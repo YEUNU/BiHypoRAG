@@ -554,4 +554,39 @@ async def test_hoprag_run_coro_sync_reuses_main_loop():
     assert observed_loop_id == id(main_loop)
 
 
+# 17. HopRAGAdapter parameterizes dense vector Cypher queries (no literal vector in query string)
+def test_hoprag_parameterized_dense_retrieve(monkeypatch):
+    from models.hoprag.hoprag_adapter import HopRAGAdapter
+
+    class _FakeHopRetriever:
+        def __init__(self, **_kw):
+            self.calls = []
+            self.driver = MagicMock()
+
+    fake_hop_ret = types.ModuleType("HopRetriever")
+    fake_hop_ret.HopRetriever = _FakeHopRetriever  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "HopRetriever", fake_hop_ret)
+    monkeypatch.setitem(sys.modules, "tool", types.ModuleType("tool"))
+
+    adapter = HopRAGAdapter(model_id="local", corpus_tag="unit")
+    recorded = []
+
+    class _FakeSess:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            pass
+        def run(self, cypher, params=None):
+            recorded.append((cypher, params))
+            return [{"dense_node": {"text": "chunk A"}, "dense_score": 0.9}]
+
+    adapter._retriever.driver.session = lambda: _FakeSess()  # noqa: SLF001
+    out = adapter._retriever.dense_retrieve_node([0.1, 0.2, 0.3], {})  # noqa: SLF001
+    assert out == [({"text": "chunk A"}, 0.9)]
+    cypher, params = recorded[0]
+    assert "$embedding" in cypher and "$index" in cypher
+    assert "0.1" not in cypher
+    assert params == {"index": "HO_unit_node_dense_idx", "embedding": [0.1, 0.2, 0.3]}
+
+
 

@@ -242,7 +242,7 @@ class HopRAGAdapter:
 
     def _build_official_retriever(self):
         hop_cls = getattr(self._hop_module, "HopRetriever")
-        return hop_cls(
+        retriever = hop_cls(
             llm=self.model_id,
             max_hop=self.max_hop,
             entry_type="node",
@@ -255,6 +255,47 @@ class HopRAGAdapter:
             mock_sparse=False,
             reranker=None,
         )
+        hop_module = self._hop_module
+
+        def _parameterized_dense_retrieve_node(_self, embedding, context):
+            emb = embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+            cypher = (
+                "CALL db.index.vector.queryNodes($index, 40, $embedding) "
+                "YIELD node AS dense_node, score AS dense_score "
+                "RETURN dense_node, dense_score ORDER BY dense_score DESC"
+            )
+            start_dense = []
+            with _self.driver.session() as session:
+                result = session.run(cypher, {"index": hop_module.node_dense_index_name, "embedding": emb})
+                if result is None:
+                    return None
+                for record in result:
+                    start_dense.append((record["dense_node"], record["dense_score"]))
+            start_dense = sorted(start_dense, key=lambda x: x[1], reverse=True)
+            start_dense = [(node, score) for node, score in start_dense if node["text"] not in context]
+            return start_dense or None
+
+        def _parameterized_dense_retrieve_edge(_self, embedding, context):
+            emb = embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+            cypher = (
+                "CALL db.index.vector.queryRelationships($index, 40, $embedding) "
+                "YIELD relationship AS dense_edge, score AS dense_score "
+                "WITH dense_edge, dense_score "
+                "MATCH (startNode)-[dense_edge]->(endNode) "
+                "RETURN endNode, dense_edge, dense_score"
+            )
+            start_dense = []
+            with _self.driver.session() as session:
+                result = session.run(cypher, {"index": hop_module.edge_dense_index_name, "embedding": emb})
+                if result is None:
+                    return None
+                for record in result:
+                    start_dense.append((record["endNode"], record["dense_edge"], record["dense_score"]))
+            return [(node, score) for node, _edge, score in start_dense if node["text"] not in context]
+
+        retriever.dense_retrieve_node = types.MethodType(_parameterized_dense_retrieve_node, retriever)
+        retriever.dense_retrieve_edge = types.MethodType(_parameterized_dense_retrieve_edge, retriever)
+        return retriever
 
     async def _run_official_retrieval(self, query: str) -> list[str]:
         self._active_loop = asyncio.get_running_loop()
