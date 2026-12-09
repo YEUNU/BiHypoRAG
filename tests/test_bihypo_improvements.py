@@ -654,5 +654,24 @@ async def test_bridge_graph_search_fuses_pass1_and_max_pass2_and_early_stops(mon
     assert [n["title"] for n in early_nodes] == ["DocA", "DocB"]
 
 
+# 19. HopRAG indexer caches OpenAI client per (base_url, api_key) to avoid FD exhaustion
+def test_hoprag_indexer_caches_openai_client(monkeypatch):
+    from models.hoprag.official_indexer import _install_openai_patches
+
+    fake_tool = types.ModuleType("tool")
+    fake_tool._get_chat_completion = lambda *a, **kw: ("ok", [])  # type: ignore[attr-defined]
+    fake_tool.txt2obj = json.loads  # type: ignore[attr-defined]
+    fake_tool.OpenAI = lambda **_kw: object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tool", fake_tool)
+
+    _install_openai_patches()
+    c1 = fake_tool.OpenAI(api_key="k1", base_url="http://llm.example.test/v1")
+    c2 = fake_tool.OpenAI(api_key="k1", base_url="http://llm.example.test/v1")
+    c3 = fake_tool.OpenAI(api_key="k2", base_url="http://llm.example.test/v1")
+    assert c1 is c2
+    assert c1 is not c3
+
+
+
 
 

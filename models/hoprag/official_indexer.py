@@ -152,6 +152,20 @@ def _install_openai_patches() -> None:
     tool._get_chat_completion = _capped_get_chat_completion
     tool.txt2obj = _parse_json_strict
 
+    orig_openai = getattr(tool, "OpenAI", None)
+    if orig_openai is not None:
+        client_cache: dict[tuple[str, str], object] = {}
+        cache_lock = threading.Lock()
+
+        def _cached_openai(*args, **kwargs):
+            key = (str(kwargs.get("base_url", "")), str(kwargs.get("api_key", "")))
+            with cache_lock:
+                if key not in client_cache:
+                    client_cache[key] = orig_openai(*args, **kwargs)
+                return client_cache[key]
+
+        tool.OpenAI = _cached_openai
+
 
 def _install_optional_stubs() -> None:
     if "torch" not in sys.modules:
