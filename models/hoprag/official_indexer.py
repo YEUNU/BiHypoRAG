@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -110,6 +111,12 @@ def _install_openai_patches() -> None:
     max_input_chars = 3000
     orig_get_chat_completion = tool._get_chat_completion
 
+    def _parse_json_strict(text: str):
+        cleaned = str(text or "").strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+        return json.loads(cleaned)
+
     def _capped_get_chat_completion(chat, return_json=True, model=None, max_tokens=4096, keys=None):
         messages = list(chat)
         for i in range(len(messages) - 1, -1, -1):
@@ -118,16 +125,32 @@ def _install_openai_patches() -> None:
                 if len(text) > max_input_chars:
                     messages[i] = {**messages[i], "content": text[:max_input_chars]}
                 break
-        return orig_get_chat_completion(
+        res = orig_get_chat_completion(
             messages,
             return_json=return_json,
             model=model,
             max_tokens=min(max_tokens, max_output),
             keys=keys,
         )
+        if return_json and keys:
+            if isinstance(res, tuple) and len(res) == len(keys) + 1:
+                return res
+            chat_history = res[-1] if isinstance(res, tuple) and res else None
+            assistant_text = (
+                chat_history[-1].get("content", "")
+                if isinstance(chat_history, list) and chat_history and isinstance(chat_history[-1], dict)
+                else ""
+            )
+            obj = _parse_json_strict(assistant_text)
+            if isinstance(obj, dict):
+                lower_map = {str(k).lower(): v for k, v in obj.items()}
+                if all(str(k).lower() in lower_map for k in keys):
+                    return (*[lower_map[str(k).lower()] for k in keys], chat_history)
+            raise ValueError(f"HopRAG JSON response missing required keys {keys!r}")
+        return res
 
     tool._get_chat_completion = _capped_get_chat_completion
-    tool.txt2obj = json.loads
+    tool.txt2obj = _parse_json_strict
 
 
 def _install_optional_stubs() -> None:

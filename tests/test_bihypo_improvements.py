@@ -513,3 +513,27 @@ async def test_batched_flush_unlocked_merges_multiple_docs():
     assert len(executed[0][1]["chunks"]) == 3
     assert executed[1][1]["pairs"] == [{"src_id": "c1", "tgt_id": "c2"}]
 
+
+# 15. HopRAG indexer JSON key validation & case-insensitive recovery
+def test_hoprag_json_key_validation_and_recovery(monkeypatch):
+    from models.hoprag.official_indexer import _install_openai_patches
+
+    fake_tool = types.ModuleType("tool")
+
+    def fake_orig(messages, return_json=True, model=None, max_tokens=4096, keys=None):
+        _ = return_json, model, max_tokens, keys
+        payload = messages[-1]["content"]
+        return (messages + [{"role": "assistant", "content": payload}],)
+
+    fake_tool._get_chat_completion = fake_orig  # type: ignore[attr-defined]
+    fake_tool.txt2obj = json.loads  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tool", fake_tool)
+
+    _install_openai_patches()
+    val, _hist = fake_tool._get_chat_completion([{"role": "user", "content": '```json\n{"title": "Recovered"}\n```'}], keys=["Title"])
+    assert val == "Recovered"
+
+    with pytest.raises(ValueError, match="missing required keys"):
+        fake_tool._get_chat_completion([{"role": "user", "content": "{}"}], keys=["Title"])
+
+
