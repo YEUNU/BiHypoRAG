@@ -4,7 +4,12 @@ import re
 from typing import Any, Optional
 
 from core.config import RAGConfig
-from utils.prompts import QUERY_REWRITE_FORMAT, QUERY_REWRITE_PROMPT
+from utils.prompts import (
+    BRIDGE_EXPANSION_FORMAT,
+    BRIDGE_EXPANSION_PROMPT,
+    QUERY_REWRITE_FORMAT,
+    QUERY_REWRITE_PROMPT,
+)
 
 from .indexer import BiHypoIndexer
 from .text_utils import (
@@ -362,6 +367,133 @@ class BiHypoRetriever:
         final_nodes = sorted(collected.values(), key=lambda x: x.get("final_score", x.get("combined_score", 0.0)), reverse=True)[:top_k]
         for node in final_nodes:
             node.pop("body_embedding", None)
+        if not final_nodes:
+            return "", []
+        return build_context_from_nodes(final_nodes), final_nodes
+
+    @staticmethod
+    def _dedup_by_document(nodes: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for node in nodes:
+            key = str(node.get("title") or node.get("source") or node.get("id") or "").strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(node)
+            if len(out) >= top_k:
+                break
+        return out
+
+    async def _expand_next_window(self, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        window = max(0, RAGConfig.NEXT_CONTEXT_WINDOW)
+        if not nodes or window == 0:
+            return nodes
+        titles = list({str(n.get("title", "")).strip() for n in nodes if str(n.get("title", "")).strip()})
+        if not titles:
+            return nodes
+        cypher = f"""
+            MATCH (c:{self.indexer.chunk_label})
+            WHERE c.title IN $titles
+            RETURN c.title AS title, c.sent_id AS sent_id, c.text AS text
+            ORDER BY c.title, c.sent_id
+        """
+        async with self.neo4j.driver.session() as session:
+            res = await session.run(cypher, {"titles": titles})  # type: ignore
+            rows = [dict(r) async for r in res]
+
+        by_title: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_title.setdefault(str(row.get("title", "")), []).append(row)
+
+        expanded: list[dict[str, Any]] = []
+        for node in nodes:
+            chunks = by_title.get(str(node.get("title", "")), [])
+            if len(chunks) > 1:
+                sid = int(node.get("sent_id", 0) or 0)
+                win_texts = [
+                    str(c.get("text", "") or "")
+                    for c in chunks
+                    if abs(int(c.get("sent_id", 0) or 0) - sid) <= window
+                ]
+                merged = " ".join(t for t in win_texts if t).strip()
+                expanded.append({**node, "text": merged or node.get("text", "")})
+            else:
+                expanded.append(node)
+        return expanded
+
+    async def _generate_bridge_queries(self, query: str, context: str) -> list[str]:
+        max_queries = max(0, RAGConfig.BRIDGE_QUERY_COUNT)
+        if not query or not context or max_queries == 0:
+            return []
+        messages = [
+            {"role": "user", "content": BRIDGE_EXPANSION_PROMPT.format(query=query, context=context)},
+            {"role": "user", "content": BRIDGE_EXPANSION_FORMAT},
+        ]
+        data = await self.llm.generate_json(messages, apply_default_sampling=False)
+        raw_queries = data.get("follow_up_queries", [])
+        if not isinstance(raw_queries, list):
+            raise ValueError(f"Expected list for 'follow_up_queries', got {type(raw_queries).__name__}")
+        unique: list[str] = []
+        seen = {normalize_term(query)}
+        for item in raw_queries:
+            if not isinstance(item, str):
+                continue
+            norm = normalize_term(item)
+            if norm and norm not in seen:
+                seen.add(norm)
+                unique.append(item.strip())
+        return unique[:max_queries]
+
+    async def bridge_graph_search(self, query: str, depth: int = 1, top_k: int = 10) -> tuple[str, list[dict[str, Any]]]:
+        pool_k = max(top_k, RAGConfig.BRIDGE_POOL_LIMIT)
+        _, p1_raw = await self.graph_search(query, depth=depth, top_k=pool_k)
+        p1_dedup = self._dedup_by_document(p1_raw, top_k=top_k)
+        if not p1_dedup:
+            return "", []
+
+        ctx_k = max(1, min(len(p1_dedup), RAGConfig.BRIDGE_CONTEXT_TOP_K))
+        top_nodes = await self._expand_next_window(p1_dedup[:ctx_k])
+        follow_ups = await self._generate_bridge_queries(query, build_context_from_nodes(top_nodes))
+
+        if follow_ups:
+            followup_k = max(top_k, RAGConfig.BRIDGE_FOLLOWUP_LIMIT)
+            p2_batches = await asyncio.gather(
+                *[self.graph_search(fq, depth=depth, top_k=followup_k) for fq in follow_ups]
+            )
+            k_rrf = float(max(1, RAGConfig.BRIDGE_RRF_K))
+            w_bridge = float(RAGConfig.BRIDGE_FOLLOWUP_WEIGHT)
+            p1_scores: dict[str, float] = {}
+            p2_max: dict[str, float] = {}
+            node_by_key: dict[str, dict[str, Any]] = {}
+
+            for rank, nd in enumerate(p1_dedup):
+                key = str(nd.get("title") or nd.get("source") or nd.get("id") or "").strip().lower()
+                if not key:
+                    continue
+                p1_scores[key] = 1.0 / (k_rrf + rank)
+                node_by_key[key] = nd
+
+            for _, batch_nodes in p2_batches:
+                for rank, nd in enumerate(self._dedup_by_document(batch_nodes, top_k=top_k)):
+                    key = str(nd.get("title") or nd.get("source") or nd.get("id") or "").strip().lower()
+                    if not key:
+                        continue
+                    score = w_bridge / (k_rrf + rank)
+                    if score > p2_max.get(key, 0.0):
+                        p2_max[key] = score
+                    if key not in node_by_key:
+                        node_by_key[key] = nd
+
+            ranked_keys = sorted(
+                node_by_key.keys(),
+                key=lambda k: p1_scores.get(k, 0.0) + p2_max.get(k, 0.0),
+                reverse=True,
+            )[:top_k]
+            final_nodes = await self._expand_next_window([node_by_key[k] for k in ranked_keys])
+        else:
+            final_nodes = await self._expand_next_window(p1_dedup)
+
         if not final_nodes:
             return "", []
         return build_context_from_nodes(final_nodes), final_nodes

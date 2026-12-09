@@ -137,6 +137,7 @@ async def test_fixed_window_parallel_chunking_and_text_utils(monkeypatch):
 async def test_graph_search_weighted_bidirectional_and_hop_decay(monkeypatch):
     monkeypatch.setattr(RAGConfig, "HOP_DECAY", 0.85)
     monkeypatch.setattr(RAGConfig, "BIDIRECTIONAL_NEXT", True)
+    monkeypatch.setattr(RAGConfig, "ENABLE_BRIDGE_EXPANSION", False)
 
     rag = GraphRAG(strategy="bihypo")
     cypher = rag.retriever._build_traversal_cypher()  # noqa: SLF001
@@ -587,6 +588,71 @@ def test_hoprag_parameterized_dense_retrieve(monkeypatch):
     assert "$embedding" in cypher and "$index" in cypher
     assert "0.1" not in cypher
     assert params == {"index": "HO_unit_node_dense_idx", "embedding": [0.1, 0.2, 0.3]}
+
+
+# 18. Evidence-grounded bridge expansion fuses Pass-1 + max Pass-2, expands NEXT window, and supports early stop
+@pytest.mark.asyncio
+async def test_bridge_graph_search_fuses_pass1_and_max_pass2_and_early_stops(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "ENABLE_BRIDGE_EXPANSION", True)
+    monkeypatch.setattr(RAGConfig, "NEXT_CONTEXT_WINDOW", 1)
+    monkeypatch.setattr(RAGConfig, "BRIDGE_CONTEXT_TOP_K", 2)
+    monkeypatch.setattr(RAGConfig, "BRIDGE_QUERY_COUNT", 2)
+    monkeypatch.setattr(RAGConfig, "BRIDGE_FOLLOWUP_WEIGHT", 0.85)
+    monkeypatch.setattr(RAGConfig, "BRIDGE_RRF_K", 20)
+
+    rag = GraphRAG(strategy="bihypo")
+
+    async def fake_graph_search(q, depth=1, top_k=10):
+        _ = depth, top_k
+        if q == "initial multi-hop query":
+            return "", [
+                {"id": "a0", "title": "DocA", "sent_id": 0, "text": "A0"},
+                {"id": "a1", "title": "DocA", "sent_id": 1, "text": "A1"},
+                {"id": "b0", "title": "DocB", "sent_id": 0, "text": "B0"},
+            ]
+        return "", [{"id": "c0", "title": "DocC", "sent_id": 0, "text": "C0"}]
+
+    rag.retriever.graph_search = fake_graph_search  # type: ignore[method-assign]
+    rag.llm.generate_json = AsyncMock(return_value={"follow_up_queries": ["Who founded entity X?"]})  # type: ignore[method-assign]
+
+    class _FakeRes:
+        def __init__(self, rows):
+            self._iter = iter(rows)
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class _FakeSess:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_a):
+            return False
+        async def run(self, _cypher, params=None):
+            titles = (params or {}).get("titles", [])
+            rows = []
+            if "DocA" in titles:
+                rows.extend([
+                    {"title": "DocA", "sent_id": 0, "text": "A0"},
+                    {"title": "DocA", "sent_id": 1, "text": "A1"},
+                    {"title": "DocA", "sent_id": 2, "text": "A2"},
+                ])
+            return _FakeRes(rows)
+
+    rag.neo4j.driver = MagicMock()
+    rag.neo4j.driver.session = MagicMock(return_value=_FakeSess())
+
+    _, nodes = await rag.graph_search("initial multi-hop query", depth=1, top_k=3)
+    assert [n["title"] for n in nodes] == ["DocA", "DocB", "DocC"]
+    assert nodes[0]["text"] == "A0 A1"
+
+    rag.llm.generate_json = AsyncMock(return_value={"follow_up_queries": []})  # type: ignore[method-assign]
+    _, early_nodes = await rag.graph_search("initial multi-hop query", depth=1, top_k=3)
+    assert [n["title"] for n in early_nodes] == ["DocA", "DocB"]
+
 
 
 

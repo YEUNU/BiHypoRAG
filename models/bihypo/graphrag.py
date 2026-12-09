@@ -71,6 +71,8 @@ class GraphRAG:
         return await self.retriever.retrieve(query, top_k=top_k)
 
     async def graph_search(self, query: str, depth: int = 1, top_k: int = 10) -> tuple[str, list[dict[str, Any]]]:
+        if RAGConfig.ENABLE_BRIDGE_EXPANSION:
+            return await self.retriever.bridge_graph_search(query, depth=depth, top_k=top_k)
         return await self.retriever.graph_search(query, depth=depth, top_k=top_k)
 
     async def run_workflow(

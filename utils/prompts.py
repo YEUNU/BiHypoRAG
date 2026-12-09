@@ -40,6 +40,22 @@ Output ONLY JSON:
 {{"positive_queries": []}}
 """
 
+BRIDGE_EXPANSION_PROMPT = """
+Given a multi-hop question and the retrieved passages so far, identify whether any intermediate entity or bridge fact needed to answer the question is still missing.
+If the passages already contain all facts needed to answer the question directly, return an empty list.
+Otherwise, output 1 to 2 concise follow-up search queries that substitute concrete entity names discovered in the passages to retrieve the missing next-hop evidence.
+
+Question: {query}
+
+Retrieved Passages:
+{context}
+"""
+
+BRIDGE_EXPANSION_FORMAT = """
+Output ONLY JSON:
+{{"follow_up_queries": []}}
+"""
+
 ANSWER_SYNTHESIS_TEMPLATE = (
     "You are a precise question answering assistant. "
     "Answer the question using only the provided context.\n"
