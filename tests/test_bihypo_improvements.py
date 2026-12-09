@@ -537,3 +537,21 @@ def test_hoprag_json_key_validation_and_recovery(monkeypatch):
         fake_tool._get_chat_completion([{"role": "user", "content": "{}"}], keys=["Title"])
 
 
+# 16. HopRAGAdapter._run_coro_sync reuses running main event loop without extra loop/client entries
+@pytest.mark.asyncio
+async def test_hoprag_run_coro_sync_reuses_main_loop():
+    from models.hoprag.hoprag_adapter import _run_coro_sync
+
+    main_loop = asyncio.get_running_loop()
+
+    async def capture_loop_id():
+        return id(asyncio.get_running_loop())
+
+    def worker():
+        return _run_coro_sync(capture_loop_id(), loop=main_loop)
+
+    observed_loop_id = await asyncio.to_thread(worker)
+    assert observed_loop_id == id(main_loop)
+
+
+

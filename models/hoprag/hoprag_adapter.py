@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from core.config import RAGConfig
 from core.neo4j_service import Neo4jService
-from core.vllm_client import get_llm_client
+from core.vllm_client import VLLMClient, get_llm_client
 from utils.prompts import ANSWER_SYNTHESIS_TEMPLATE
 
 
@@ -21,12 +21,24 @@ def _format_context_from_nodes(nodes: list[dict[str, Any]]) -> str:
     )
 
 
-def _run_coro_sync(coro):
+def _run_coro_sync(coro, loop: Optional[asyncio.AbstractEventLoop] = None):
     base = RAGConfig.LLM_REQUEST_TIMEOUT or 300
     hard_timeout = base + 60
 
+    if loop is not None and loop.is_running():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not loop:
+            fut = asyncio.run_coroutine_threadsafe(asyncio.wait_for(coro, timeout=hard_timeout), loop)
+            return fut.result(timeout=hard_timeout + 5)
+
     async def _guarded():
-        return await asyncio.wait_for(coro, timeout=hard_timeout)
+        try:
+            return await asyncio.wait_for(coro, timeout=hard_timeout)
+        finally:
+            await VLLMClient.global_close()
 
     try:
         asyncio.get_running_loop()
@@ -133,6 +145,7 @@ class HopRAGAdapter:
         self.max_hop = max_hop
         self.top_k = top_k
         self.corpus_tag = corpus_tag
+        self._active_loop: Optional[asyncio.AbstractEventLoop] = None
 
         self.llm = get_llm_client(model_id)
         self.vllm = get_llm_client(model_id)
@@ -189,9 +202,9 @@ class HopRAGAdapter:
 
         def _get_doc_embeds(documents, _model):
             if isinstance(documents, str):
-                return _run_coro_sync(self.vllm.get_embedding(documents))
+                return _run_coro_sync(self.vllm.get_embedding(documents), loop=self._active_loop)
             docs = [str(d) for d in documents]
-            return _run_coro_sync(self.vllm.get_embeddings(docs))
+            return _run_coro_sync(self.vllm.get_embeddings(docs), loop=self._active_loop)
 
         def _load_language_model(model_name):
             return model_name
@@ -200,9 +213,9 @@ class HopRAGAdapter:
             messages = chat if isinstance(chat, list) else [{"role": "user", "content": str(chat)}]
             _ = model, max_tokens
             if not return_json:
-                response = _run_coro_sync(self.llm.generate_response(messages, temperature=0.0))
+                response = _run_coro_sync(self.llm.generate_response(messages, temperature=0.0), loop=self._active_loop)
                 return response, messages
-            generated = _run_coro_sync(self.llm.generate_json(messages, temperature=0.0))
+            generated = _run_coro_sync(self.llm.generate_json(messages, temperature=0.0), loop=self._active_loop)
             values = [generated.get(k, "") for k in (keys or [])]
             return (*values, messages)
 
@@ -244,6 +257,7 @@ class HopRAGAdapter:
         )
 
     async def _run_official_retrieval(self, query: str) -> list[str]:
+        self._active_loop = asyncio.get_running_loop()
         context_texts, _ = await asyncio.to_thread(self._retriever.search_docs, query)
         if not isinstance(context_texts, list):
             return []
