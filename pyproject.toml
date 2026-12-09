@@ -1,0 +1,54 @@
+[project]
+name = "bihyporag"
+version = "0.1.0"
+description = "BiHypoRAG: Bidirectional Hypothetical-Query Bridge Graph RAG for Multi-Hop QA (KTSDE)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "neo4j",
+    "openai",
+    "numpy",
+    "httpx",
+    "python-dotenv",
+    "tqdm",
+    "requests",
+    "tiktoken",
+    "pandas",
+    "pyarrow",
+]
+
+[project.optional-dependencies]
+# Test/dev tooling. Install with: VIRTUAL_ENV=.venv uv pip install -e ".[dev]"
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+# Optional baseline dependencies (MS-GraphRAG & HopRAG)
+baselines = [
+    "graphrag>=3.0.0",
+    "spacy",
+    "loguru",
+]
+# Heavy local GPU serving dependencies (only needed if running vLLM locally)
+serve = [
+    "vllm>=0.15.0",
+    "uvicorn",
+    "fastapi",
+    "sentence-transformers",
+    "torch",
+    "transformers",
+    "accelerate",
+    "flashinfer-python",
+]
+
+# Flat-layout collection of top-level dirs (cli/core/models/utils/...).
+[tool.setuptools]
+py-modules = []
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# E402: main.py needs sys.path.append before local imports
+per-file-ignores = { "main.py" = ["E402"] }

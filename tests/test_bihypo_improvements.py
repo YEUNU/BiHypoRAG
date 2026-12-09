@@ -1,0 +1,503 @@
+"""Unit tests for BiHypoRAG's core indexing, retrieval, strict error handling, and full-benchmark prep."""
+import asyncio
+import json
+import sys
+import types
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from core.config import RAGConfig
+from core.vllm_client import VLLMClient
+from data.prepare_benchmarks import prepare_dataset
+from models.bihypo.chunker import extract_knowledge
+from models.bihypo.graphrag import GraphRAG
+from models.bihypo.text_utils import cosine_similarity, dedupe_preserve_order, normalize_term, sanitize_fulltext_query
+
+
+# 1. Embedding cosine + RRF combined scoring (no cross-encoder reranker)
+@pytest.mark.asyncio
+async def test_combined_embedding_and_rrf_scoring(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "RERANK_FREE_ALPHA", 0.35)
+    rag = GraphRAG(strategy="bihypo")
+
+    candidates = [
+        {"id": "c1", "title": "DocA", "text": "alpha", "rrf_score": 1.0, "vector_score": 0.4},
+        {"id": "c2", "title": "DocB", "text": "beta", "rrf_score": 0.5, "vector_score": 0.9},
+    ]
+    ranked = await rag.retriever.score_candidates("test query", candidates, top_k=2)
+    assert ranked[0]["id"] == "c2"
+    assert ranked[0]["combined_score"] == pytest.approx(0.76)
+    assert ranked[1]["combined_score"] == pytest.approx(0.61)
+
+
+# 2. body_vector_index separation
+@pytest.mark.asyncio
+async def test_setup_index_uses_body_embedding_and_build_graph_separates(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "BODY_INDEX_SEPARATE", True)
+    rag = GraphRAG(strategy="bihypo")
+    queries = []
+
+    async def fake_exec(q, params=None):
+        queries.append((q, params))
+        return []
+
+    rag.neo4j.execute_query = fake_exec  # type: ignore[method-assign]
+    await rag.setup_index()
+    body_idx_queries = [q for q, _p in queries if rag.indexer.body_vector_index in q]
+    assert body_idx_queries and "ON (n.body_embedding)" in body_idx_queries[0]
+
+    rag.indexer._embed_sparse = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[[[1.0, 0.0]], [[0.0, 1.0]], [[0.5, 0.5]]]
+    )
+    knowledge = {
+        "chunks": [{
+            "text": "Inception was released in 2010.",
+            "title": "Inception",
+            "sent_id": 0,
+            "q_minus": ["When was Inception released?"],
+            "q_plus": ["Who directed the 2010 film Inception?"],
+            "summary": "Release year.",
+        }]
+    }
+    await rag.indexer.build_graph(knowledge, source="Inception.txt", document_filename="Inception.txt")
+    item = rag.indexer._pending_batch[-1]["data"][0]  # noqa: SLF001
+    assert "embedding" not in item
+    assert "page" not in item
+    assert item["body_embedding"] == [1.0, 0.0]
+    assert item["q_minus_embedding"] == [0.0, 1.0]
+    assert item["q_plus"] == ["Who directed the 2010 film Inception?"]
+
+    # Legacy collapsed ablation mode
+    monkeypatch.setattr(RAGConfig, "BODY_INDEX_SEPARATE", False)
+    rag.indexer._embed_sparse = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[[[1.0, 0.0]], [[0.0, 1.0]], [[]]]
+    )
+    await rag.indexer.build_graph(knowledge, source="Inception.txt", document_filename="Inception.txt")
+    collapsed_item = rag.indexer._pending_batch[-1]["data"][0]  # noqa: SLF001
+    assert collapsed_item["body_embedding"] == [0.0, 1.0]
+
+
+# 3. Directional HOP edges (Q+ -> Q- / body) without score thresholds
+@pytest.mark.asyncio
+async def test_directional_hop_edges_query_q_minus_and_body(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "HOP_TARGET", "q_minus_body")
+    monkeypatch.setattr(RAGConfig, "HOP_LINK_LIMIT", 2)
+
+    rag = GraphRAG(strategy="bihypo")
+    rag.llm.get_embeddings = AsyncMock(return_value=[[0.9, 0.1]])
+
+    queried_indexes = []
+
+    async def fake_retry(query, params=None):
+        _ = query
+        idx = (params or {}).get("index", "")
+        queried_indexes.append(idx)
+        if idx == rag.indexer.q_minus_vector_index:
+            return [{"id": "tgt_1", "text": "T1", "score": 0.88}, {"id": "tgt_3", "text": "T3", "score": 0.60}]
+        if idx == rag.indexer.body_vector_index:
+            return [{"id": "tgt_1", "text": "T1", "score": 0.80}, {"id": "tgt_2", "text": "T2", "score": 0.82}]
+        return []
+
+    rag.indexer.retry_query = fake_retry  # type: ignore[method-assign]
+    edges = await rag.indexer._process_hop_wave(  # noqa: SLF001
+        [{"id": "src_1", "source": "doc_a.txt", "q_plus": ["Who directed Inception?"], "q_plus_embed": [0.1, 0.9]}],
+        asyncio.Semaphore(4),
+    )
+
+    rag.llm.get_embeddings.assert_awaited_once_with(["Who directed Inception?"], encoding_type="query")
+    assert rag.indexer.q_minus_vector_index in queried_indexes
+    assert rag.indexer.body_vector_index in queried_indexes
+    assert edges == [{"src_id": "src_1", "tgt_id": "tgt_1", "score": 0.88}, {"src_id": "src_1", "tgt_id": "tgt_2", "score": 0.82}]
+
+
+# 4. Fixed-window parallel chunking & text utilities
+@pytest.mark.asyncio
+async def test_fixed_window_parallel_chunking_and_text_utils(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "CHUNK_CACHE_ENABLED", False)
+    monkeypatch.setattr(RAGConfig, "MAX_CHUNK_SENTENCES", 2)
+
+    indexing_llm = MagicMock()
+    indexing_llm.generate_json = AsyncMock(return_value={"summary": "S", "q_minus": ["Q-"], "q_plus": ["Q+"]})
+
+    text = "Title: Doc\nSentence A1. Sentence A2. Sentence B1."
+    knowledge = await extract_knowledge(indexing_llm=indexing_llm, content=text, source="doc.txt")
+    assert len(knowledge["chunks"]) == 2
+    assert "page" not in knowledge["chunks"][0]
+    assert indexing_llm.generate_json.await_count == 2
+    assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+    assert cosine_similarity([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
+    assert normalize_term("Foo_Bar-Baz") == "foo bar baz"
+    assert sanitize_fulltext_query("Apple+Inc:(2024)?") == "Apple Inc 2024"
+    assert dedupe_preserve_order(["Who?", "who?", "When?"]) == ["Who?", "When?"]
+
+
+# 5. Weighted offline HOP traversal + bidirectional NEXT + HOP_DECAY
+@pytest.mark.asyncio
+async def test_graph_search_weighted_bidirectional_and_hop_decay(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "HOP_DECAY", 0.85)
+    monkeypatch.setattr(RAGConfig, "BIDIRECTIONAL_NEXT", True)
+
+    rag = GraphRAG(strategy="bihypo")
+    cypher = rag.retriever._build_traversal_cypher()  # noqa: SLF001
+    assert "-[r:NEXT|HOP]-" in cypher
+    assert "ORDER BY edge_score DESC" in cypher
+
+    rag.llm.get_embedding = AsyncMock(return_value=[1.0, 0.0])
+    rag.retriever.retrieve = AsyncMock(  # type: ignore[method-assign]
+        return_value=("seed", [{"id": "seed_1", "title": "Doc1", "sent_id": 0, "text": "S", "rrf_score": 1.0, "vector_score": 0.9, "combined_score": 0.9}])
+    )
+
+    class _FakeResult:
+        def __init__(self, rows):
+            self._iter = iter(rows)
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def run(self, query, params=None):
+            _ = query, params
+            return _FakeResult([{
+                "id": "hop_1", "title": "Doc2", "sent_id": 1, "text": "Hop",
+                "source": "doc2.txt", "body_embedding": [1.0, 0.0], "edge_score": 0.92, "edge_type": "HOP",
+            }])
+
+    rag.neo4j.driver = MagicMock()
+    rag.neo4j.driver.session = MagicMock(return_value=_FakeSession())
+    _, nodes = await rag.graph_search("query", depth=1, top_k=2)
+    by_id = {n["id"]: n for n in nodes}
+    assert by_id["hop_1"]["hop_depth"] == 1
+    assert "body_embedding" not in by_id["hop_1"]
+    assert by_id["hop_1"]["final_score"] < by_id["seed_1"]["final_score"]
+    assert rag.llm.get_embedding.await_count == 1
+
+
+# 6. Single-pass parallel multi-channel retrieval & VLLMClient strict error handling + auth separation
+@pytest.mark.asyncio
+async def test_retrieve_single_pass_parallel_and_strict_error_handling(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "ENABLE_QUERY_REWRITE", True)
+    monkeypatch.setattr(RAGConfig, "QUERY_REWRITE_COUNT", 1)
+    monkeypatch.setattr(RAGConfig, "ABLATION_Q_MINUS", True)
+    monkeypatch.setattr(RAGConfig, "ABLATION_Q_PLUS", True)
+    monkeypatch.setattr(RAGConfig, "HYPO_CHANNEL_VARIANT", "full")
+
+    rag = GraphRAG(strategy="bihypo")
+    rag.retriever.rewrite_query = AsyncMock(return_value=["rewritten"])  # type: ignore[method-assign]
+    rag.llm.get_embeddings = AsyncMock(return_value=[[1.0, 0.0], [0.8, 0.2]])
+    calls = []
+
+    async def fake_hybrid(query_text, limit, channel="body", query_embedding=None):
+        _ = limit
+        calls.append((query_text, channel, query_embedding))
+        return [{"id": f"{channel}_{query_text[:3]}", "title": "D", "sent_id": 0, "text": "t", "rrf_score": 1.0, "vector_score": 0.8}]
+
+    rag.retriever.hybrid_candidates = fake_hybrid  # type: ignore[method-assign]
+    _, nodes = await rag.retrieve("original", top_k=3)
+    assert len(calls) == 6
+    assert {c[1] for c in calls} == {"q_minus", "body", "q_plus"}
+    assert nodes
+
+    monkeypatch.setattr(RAGConfig, "VLLM_URL", "http://llm.example.test/v1")
+    monkeypatch.setattr(RAGConfig, "VLLM_EMBED_URL", "http://embed.example.test/v1")
+    monkeypatch.setattr(RAGConfig, "VLLM_API_KEY", "sk-gen-example")
+    monkeypatch.setattr(RAGConfig, "VLLM_EMBED_API_KEY", "EMPTY")
+    VLLMClient._client_cache.clear()
+    client = VLLMClient(model_name="gpt-4o-mini")
+    assert client.client.api_key == "sk-gen-example"
+    assert client.embed_client.api_key == "EMPTY"
+
+    bad_resp = MagicMock()
+    bad_resp.choices = [MagicMock(message=MagicMock(content="not json"))]
+    client.client.chat.completions.create = AsyncMock(return_value=bad_resp)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="generate_json failed"):
+        await client.generate_json([{"role": "user", "content": "hi"}], max_retries=1)
+    VLLMClient._client_cache.clear()
+
+
+# 7. Synthesis runs directly without heuristic cutoffs or answer prefixes
+@pytest.mark.asyncio
+async def test_synthesis_runs_directly_when_context_present(monkeypatch):
+    rag = GraphRAG(strategy="bihypo")
+    rag.llm = MagicMock()
+    rag.llm.generate_response = AsyncMock(return_value="Alice")
+    rag.graph_search = AsyncMock(  # type: ignore[method-assign]
+        return_value=("ctx", [{"title": "Doc", "sent_id": 0, "text": "Alice", "combined_score": 0.10}])
+    )
+    monkeypatch.setattr(RAGConfig, "GRAPH_HOP_DEPTH", 1)
+
+    ans, _, trace = await rag.run_workflow("Who founded X?")
+    assert ans == "Alice"
+    assert len(trace) == 2
+    rag.llm.generate_response.assert_awaited_once()
+
+
+# 8. Baselines 2560-dim unification & full-split 3-benchmark prep (no subsampling)
+@pytest.mark.asyncio
+async def test_baselines_2560_and_full_benchmark_prep(tmp_path, monkeypatch):
+    assert RAGConfig.EMBEDDING_DIMENSIONS == 2560
+
+    fake_hop_ret = types.ModuleType("HopRetriever")
+    fake_hop_ret.HopRetriever = lambda **_kw: MagicMock()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "HopRetriever", fake_hop_ret)
+    monkeypatch.setitem(sys.modules, "tool", types.ModuleType("tool"))
+
+    from models.hoprag.hoprag_adapter import HopRAGAdapter
+    hop = HopRAGAdapter(model_id="local", corpus_tag="unit")
+    hop._run_official_retrieval = AsyncMock(return_value=["c1", "c2"])  # type: ignore[method-assign]
+    hop._lookup_nodes_by_text = AsyncMock(return_value=[{"id": 1, "title": "D1", "text": "c1", "sent_id": 0}])  # type: ignore[method-assign]
+    _, nodes = await hop.retrieve("q", top_k=1)
+    assert len(nodes) == 1
+
+    musique_raw = tmp_path / "musique.jsonl"
+    rows = [
+        {
+            "id": "2hop__1",
+            "question": "Who founded X?",
+            "answer": "Alice",
+            "paragraphs": [
+                {"title": "Doc1", "paragraph_text": "X was built by Y.", "is_supporting": True},
+                {"title": "Doc2", "paragraph_text": "Y was founded by Alice.", "is_supporting": True},
+            ],
+        },
+        {
+            "id": "2hop__2",
+            "question": "Where is Z?",
+            "answer": "Seoul",
+            "paragraphs": [
+                {"title": "Doc3", "paragraph_text": "Z is located in Seoul.", "is_supporting": True},
+            ],
+        },
+    ]
+    musique_raw.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    cdir, qpath = prepare_dataset("musique", tmp_path / "out", input_file=musique_raw)
+    assert len(list(cdir.glob("*.txt"))) == 3
+    loaded = json.loads(qpath.read_text(encoding="utf-8"))
+    assert len(loaded) == 2
+    assert loaded[0]["supporting_docs"] == ["Doc1", "Doc2"]
+    assert loaded[0]["ground_truth"] == "Alice"
+
+
+# 9. HuggingFace Parquet dict-format normalization (HotpotQA & 2WikiMultiHopQA)
+def test_hf_parquet_dict_and_list_normalization(tmp_path):
+    from data.prepare_benchmarks import normalize_hotpot_or_2wiki
+
+    hf_records = [{
+        "id": "hp_1",
+        "question": "Who directed the film starring Alice?",
+        "answer": "Bob",
+        "type": "bridge",
+        "supporting_facts": {"title": ["Film A", "Alice Bio"], "sent_id": [0, 1]},
+        "context": {
+            "title": ["Film A", "Alice Bio"],
+            "sentences": [
+                ["Film A stars Alice.", "It came out in 2020."],
+                ["Alice was born in 1990.", "Bob directed Alice in Film A."],
+            ],
+        },
+    }]
+    corpus, queries = normalize_hotpot_or_2wiki(hf_records, "hotpotqa")
+    assert set(corpus.keys()) == {"Film A", "Alice Bio"}
+    assert queries[0]["supporting_docs"] == ["Film A", "Alice Bio"]
+    assert queries[0]["supporting_facts"] == ["Film A stars Alice.", "Bob directed Alice in Film A."]
+
+    # Parquet file input roundtrip
+    import pandas as pd
+    pq_path = tmp_path / "hotpot.parquet"
+    pd.DataFrame(hf_records).to_parquet(pq_path, index=False)
+    cdir, qpath = prepare_dataset("hotpotqa", tmp_path / "pq_out", input_file=pq_path)
+    assert len(list(cdir.glob("*.txt"))) == 2
+    assert json.loads(qpath.read_text(encoding="utf-8"))[0]["ground_truth"] == "Bob"
+
+
+# 10. Benchmark checkpoint/resume & RAGConfig snapshot
+@pytest.mark.asyncio
+async def test_benchmark_checkpoint_resume_and_config_snapshot(tmp_path, monkeypatch):
+    from cli import benchmark as bench_mod
+
+    queries_file = tmp_path / "queries.json"
+    queries_file.write_text(json.dumps([
+        {"id": "q1", "dataset": "musique", "question_type": "2hop", "query": "Q1?", "ground_truth": "A1", "supporting_docs": ["D1"], "supporting_facts": []},
+        {"id": "q2", "dataset": "musique", "question_type": "2hop", "query": "Q2?", "ground_truth": "A2", "supporting_docs": ["D2"], "supporting_facts": []},
+    ]), encoding="utf-8")
+
+    run_dir = tmp_path / "out" / "bihypo" / "unit"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ck_file = run_dir / "bihypo_unit.checkpoint.jsonl"
+    ck_file.write_text(json.dumps({
+        "id": "q1", "query": "Q1?", "question_type": "2hop", "answer": "A1", "ground_truth": "A1",
+        "supporting_docs": ["D1"], "retrieved_sources": [{"doc": "D1", "text": "x", "sent_id": 0}],
+        "interaction_trace": [], "latency": 0.5, "exact_match": 1.0, "contains_match": 1.0,
+        "f1": 1.0, "precision": 1.0, "recall": 1.0, "rouge_l": 1.0, "abstained": 0.0,
+        "answer_attempted": 1.0, "sp_f1": 1.0, "recall@10": 1.0, "mrr@10": 1.0, "ndcg@10": 1.0,
+    }) + "\n", encoding="utf-8")
+
+    called_queries = []
+
+    class _FakeEngine:
+        async def run_workflow(self, query, _history):
+            called_queries.append(query)
+            return "A2", [{"doc": "D2", "text": "y", "sent_id": 0}], [{"step": "synthesis"}]
+
+    monkeypatch.setattr(bench_mod, "_build_engine", lambda *_a, **_kw: _FakeEngine())
+    summary = await bench_mod.run_benchmark(
+        queries_file=str(queries_file),
+        strategy="bihypo",
+        model_id="local",
+        corpus_tag="unit",
+        output_dir=tmp_path / "out",
+    )
+    assert called_queries == ["Q2?"]
+    assert summary["queries_count"] == 2
+    assert [d["id"] for d in summary["details"]] == ["q1", "q2"]
+    assert summary["config"]["EMBEDDING_DIMENSIONS"] == 2560
+
+
+# 11. Transient API retry & NaiveRAG fair chunking/prompting
+@pytest.mark.asyncio
+async def test_vllm_transient_retry_and_naive_fairness(monkeypatch):
+    import httpx
+    import openai
+
+    monkeypatch.setattr(RAGConfig, "LLM_MAX_RETRIES", 3)
+    monkeypatch.setattr(RAGConfig, "LLM_RETRY_DELAY", 0.0)
+    monkeypatch.setattr(RAGConfig, "VLLM_URL", "http://llm.example.test/v1")
+    monkeypatch.setattr(RAGConfig, "VLLM_EMBED_URL", "http://embed.example.test/v1")
+
+    client = VLLMClient()
+    req = httpx.Request("POST", "http://llm.example.test/v1/chat/completions")
+    resp = httpx.Response(429, request=req)
+    attempts = {"n": 0}
+
+    async def flaky_call():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise openai.RateLimitError("rate limited", response=resp, body=None)
+        return "ok"
+
+    out = await client._retry_transient(flaky_call)  # noqa: SLF001
+    assert out == "ok"
+    assert attempts["n"] == 3
+
+    from models.naive.naive_rag import NaiveRAG
+    from utils.prompts import ANSWER_SYNTHESIS_TEMPLATE
+
+    monkeypatch.setattr(RAGConfig, "MAX_CHUNK_SENTENCES", 2)
+    naive = NaiveRAG(corpus_tag="unit")
+    naive.setup_index = AsyncMock()  # type: ignore[method-assign]
+    naive.vllm.get_embeddings = AsyncMock(return_value=[[1.0, 0.0], [0.0, 1.0]])  # type: ignore[method-assign]
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def run(self, query, batch=None):
+            _ = query, batch
+
+    naive.neo4j.driver = MagicMock()
+    naive.neo4j.driver.session = MagicMock(return_value=_FakeSession())
+    await naive.index_document("doc.txt", "Title: T\nSent one. Sent two. Sent three.")
+    sent_chunks = naive.vllm.get_embeddings.call_args[0][0]
+    assert sent_chunks == ["Sent one. Sent two.", "Sent three."]
+
+    naive.retrieve = AsyncMock(return_value=("ctx", [{"title": "T", "text": "x", "sent_id": 0}]))  # type: ignore[method-assign]
+    naive.vllm.generate_response = AsyncMock(return_value="Bob")  # type: ignore[method-assign]
+    ans, _, _ = await naive.run_workflow("Who?")
+    assert ans == "Bob"
+    used_prompt = naive.vllm.generate_response.call_args[0][0][0]["content"]
+    assert used_prompt == ANSWER_SYNTHESIS_TEMPLATE.format(context="ctx", query="Who?")
+
+
+# 12. MuSiQue answer_aliases & hashed doc-title normalization across baselines
+def test_answer_aliases_and_doc_title_extraction(tmp_path):
+    from data.prepare_benchmarks import _safe_filename
+    from models.hoprag.official_indexer import _extract_doc_title
+    from utils.metrics import _normalize_doc_key, evaluate_qa_response
+
+    metrics = evaluate_qa_response(
+        response="New York City",
+        ground_truth="NYC",
+        retrieved_sources=[{"doc": _safe_filename("Grant's First Stand"), "text": "info"}],
+        supporting_docs=["Grant's First Stand"],
+        answer_aliases=["New York City", "Big Apple"],
+    )
+    assert metrics["exact_match"] == 1.0
+    assert metrics["f1"] == 1.0
+    assert metrics["rouge_l"] == 1.0
+    assert metrics["recall@10"] == 1.0
+    assert _normalize_doc_key(_safe_filename("Grant's First Stand")) == "grantsfirststand"
+
+    doc_file = tmp_path / _safe_filename("Grant's First Stand")
+    doc_file.write_text("Title: Grant's First Stand\nBody sentence.\n", encoding="utf-8")
+    assert _extract_doc_title(doc_file) == "Grant's First Stand"
+
+
+# 13. MS-GraphRAG extracts Title from documents.parquet text
+def test_ms_graphrag_extracts_title_from_documents_parquet(tmp_path, monkeypatch):
+    import pandas as pd
+    import models.ms_graphrag.official_indexer as ms_idx
+    from models.ms_graphrag.ms_adapter import MSGraphRAGAdapter
+
+    monkeypatch.setattr(ms_idx, "_OUTPUT_ROOT", tmp_path)
+    adapter = MSGraphRAGAdapter(corpus_tag="unit")
+    empty_df = pd.DataFrame()
+    docs_df = pd.DataFrame([
+        {"id": "d1", "title": "Grants_First_Stand__faee0f3a.txt", "text": "Title: Grant's First Stand\nSome body."},
+        {"id": "d2", "title": "Plain_Doc__1234abcd.txt", "text": "No prefix header here."},
+    ])
+    table_map = {
+        "entities": empty_df,
+        "communities": empty_df,
+        "community_reports": empty_df,
+        "text_units": empty_df,
+        "relationships": empty_df,
+        "documents": docs_df,
+    }
+    adapter._read_parquet = lambda name: table_map[name]  # type: ignore[method-assign]
+    adapter._ensure_loaded()  # noqa: SLF001
+    assert adapter._doc_id_to_title == {  # noqa: SLF001
+        "d1": "Grant's First Stand",
+        "d2": "Plain_Doc",
+    }
+
+
+# 14. Batched Neo4j _flush_unlocked across multiple documents
+@pytest.mark.asyncio
+async def test_batched_flush_unlocked_merges_multiple_docs():
+    rag = GraphRAG(strategy="bihypo", corpus_tag="unit")
+    executed = []
+
+    async def fake_retry(query, params=None):
+        executed.append((query, params))
+        return []
+
+    rag.indexer.retry_query = fake_retry  # type: ignore[method-assign]
+    rag.indexer._pending_batch = [  # noqa: SLF001
+        {
+            "doc_id": "doc1.txt",
+            "data": [
+                {"id": "c1", "text": "A", "source": "doc1.txt", "title": "T1", "sent_id": 0, "body_embedding": [1.0], "q_minus_embedding": None, "q_plus_embedding": None, "q_minus_text": "", "q_plus_text": "", "chunk_summary": ""},
+                {"id": "c2", "text": "B", "source": "doc1.txt", "title": "T1", "sent_id": 1, "body_embedding": [1.0], "q_minus_embedding": None, "q_plus_embedding": None, "q_minus_text": "", "q_plus_text": "", "chunk_summary": ""},
+            ],
+        },
+        {
+            "doc_id": "doc2.txt",
+            "data": [
+                {"id": "c3", "text": "C", "source": "doc2.txt", "title": "T2", "sent_id": 0, "body_embedding": [1.0], "q_minus_embedding": None, "q_plus_embedding": None, "q_minus_text": "", "q_plus_text": "", "chunk_summary": ""},
+            ],
+        },
+    ]
+    await rag.flush_graph_batch()
+    assert len(executed) == 2
+    assert len(executed[0][1]["chunks"]) == 3
+    assert executed[1][1]["pairs"] == [{"src_id": "c1", "tgt_id": "c2"}]
+
