@@ -168,7 +168,7 @@ async def test_graph_search_weighted_bidirectional_and_hop_decay(monkeypatch):
             _ = query, params
             return _FakeResult([{
                 "id": "hop_1", "title": "Doc2", "sent_id": 1, "text": "Hop",
-                "source": "doc2.txt", "body_embedding": [1.0, 0.0], "edge_score": 0.92, "edge_type": "HOP",
+                "source": "doc2.txt", "body_embedding": [1.0, 0.0], "src_id": "seed_1", "edge_score": 0.92, "edge_type": "HOP",
             }])
 
     rag.neo4j.driver = MagicMock()
@@ -177,8 +177,20 @@ async def test_graph_search_weighted_bidirectional_and_hop_decay(monkeypatch):
     by_id = {n["id"]: n for n in nodes}
     assert by_id["hop_1"]["hop_depth"] == 1
     assert "body_embedding" not in by_id["hop_1"]
+    assert by_id["hop_1"]["final_score"] == pytest.approx((0.65 * 1.0 + 0.35 * (0.9 * 0.92)) * 0.85)
     assert by_id["hop_1"]["final_score"] < by_id["seed_1"]["final_score"]
     assert rag.llm.get_embedding.await_count == 1
+
+    hop_scored = await rag.retriever.score_candidates(
+        "query",
+        [{"id": "ortho", "title": "Doc3", "sent_id": 0, "text": "O", "body_embedding": [0.0, 1.0], "edge_score": 0.75}],
+        top_k=1,
+        query_embedding=[1.0, 0.0],
+        score_decay=1.0,
+        hop_depth=1,
+    )
+    assert hop_scored[0]["cos_score"] == pytest.approx(0.5)
+    assert hop_scored[0]["norm_rrf_score"] == pytest.approx(0.75)
 
 
 # 6. Single-pass parallel multi-channel retrieval & VLLMClient strict error handling + auth separation

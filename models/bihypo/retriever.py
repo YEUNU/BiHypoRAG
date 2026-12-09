@@ -158,7 +158,8 @@ class BiHypoRetriever:
             q_emb = query_embedding if query_embedding else await self.llm.get_embedding(query)
             if q_emb:
                 for idx in local_idx:
-                    cos_scores[idx] = max(0.0, min(1.0, cosine_similarity(q_emb, candidates[idx]["body_embedding"])))
+                    raw_cos = cosine_similarity(q_emb, candidates[idx]["body_embedding"])
+                    cos_scores[idx] = max(0.0, min(1.0, (1.0 + raw_cos) / 2.0))
                 if embed_idx:
                     doc_embs = await self.llm.get_embeddings(
                         [str(candidates[i].get("text", "") or "") for i in embed_idx],
@@ -166,15 +167,19 @@ class BiHypoRetriever:
                     )
                     for out_i, cand_i in enumerate(embed_idx):
                         emb = doc_embs[out_i] if out_i < len(doc_embs) else []
-                        cos_scores[cand_i] = max(0.0, min(1.0, cosine_similarity(q_emb, emb)))
+                        raw_cos = cosine_similarity(q_emb, emb)
+                        cos_scores[cand_i] = max(0.0, min(1.0, (1.0 + raw_cos) / 2.0))
 
         alpha = max(0.0, min(1.0, RAGConfig.RERANK_FREE_ALPHA))
         for idx, node in enumerate(candidates):
             cos = cos_scores[idx] if cos_scores[idx] is not None else 0.0
-            norm_rrf = (raw_rrfs[idx] / max_rrf) if max_rrf > 0.0 else 0.0
-            score = ((1.0 - alpha) * cos) + (alpha * norm_rrf)
+            if hop_depth > 0:
+                structural_score = max(0.0, min(1.0, float(node.get("edge_score", 0.0) or 0.0)))
+            else:
+                structural_score = (raw_rrfs[idx] / max_rrf) if max_rrf > 0.0 else 0.0
+            score = ((1.0 - alpha) * cos) + (alpha * structural_score)
             node["cos_score"] = cos
-            node["norm_rrf_score"] = norm_rrf
+            node["norm_rrf_score"] = structural_score
             node["combined_score"] = score
             node["hop_depth"] = hop_depth
             node["final_score"] = score * score_decay
@@ -262,12 +267,12 @@ class BiHypoRetriever:
             UNWIND $frontier_ids AS src_id
             MATCH (src:{chunk_label} {{id: src_id}}){rel}(related:{chunk_label})
             WHERE NOT related.id IN $visited_ids{dir_filter}
-            WITH related, max(coalesce(r.score, 1.0)) AS edge_score, collect(DISTINCT type(r))[0] AS edge_type
+            WITH related, src_id, max(coalesce(r.score, $next_edge_score)) AS edge_score, collect(DISTINCT type(r))[0] AS edge_type
             ORDER BY edge_score DESC
             LIMIT $limit
             RETURN related.id AS id, related.title AS title, related.sent_id AS sent_id,
                    related.text AS text, related.source AS source,
-                   related.body_embedding AS body_embedding, edge_score, edge_type
+                   related.body_embedding AS body_embedding, src_id, edge_score, edge_type
         """
 
     async def graph_search(self, query: str, depth: int = 1, top_k: int = 10) -> tuple[str, list[dict[str, Any]]]:
@@ -277,22 +282,26 @@ class BiHypoRetriever:
         depth = max(1, min(int(depth), 4))
 
         query_embedding = await self.llm.get_embedding(clean_query)
-        seed_top_k = max(1, min(max(1, top_k - 1), RAGConfig.GRAPH_SEARCH_LIMIT))
+        seed_top_k = max(1, min(max(1, top_k - max(0, RAGConfig.GRAPH_SEED_RESERVE)), RAGConfig.GRAPH_SEARCH_LIMIT))
         _, seed_nodes = await self.retrieve(clean_query, top_k=seed_top_k, query_embedding=query_embedding)
         if not seed_nodes:
             return "", []
 
         collected: dict[str, dict[str, Any]] = {}
-        frontier_ids: list[str] = []
+        seed_ids: list[str] = []
+        parent_scores: dict[str, float] = {}
         for node in seed_nodes:
             node.setdefault("hop_depth", 0)
             if node.get("final_score") is None:
                 node["final_score"] = float(node.get("combined_score", node.get("vector_score", 0.0)) or 0.0)
             nid = str(node.get("id", "")).strip()
             if nid:
-                frontier_ids.append(nid)
+                seed_ids.append(nid)
                 collected[nid] = node
-        visited_ids = set(frontier_ids)
+                parent_scores[nid] = float(node["final_score"])
+        visited_ids = set(seed_ids)
+        frontier_limit = max(1, min(len(seed_ids), RAGConfig.GRAPH_FRONTIER_LIMIT))
+        frontier_ids = seed_ids[:frontier_limit]
 
         step_limit = max(RAGConfig.GRAPH_SEARCH_LIMIT, top_k * 6)
         cypher = self._build_traversal_cypher()
@@ -301,9 +310,26 @@ class BiHypoRetriever:
             if not frontier_ids:
                 break
             async with self.neo4j.driver.session() as session:
-                res = await session.run(cypher, {"frontier_ids": frontier_ids, "visited_ids": list(visited_ids), "limit": step_limit})  # type: ignore
-                candidates = [dict(r) async for r in res]
+                res = await session.run(cypher, {"frontier_ids": frontier_ids, "visited_ids": list(visited_ids), "limit": step_limit, "next_edge_score": RAGConfig.NEXT_EDGE_SCORE})  # type: ignore
+                raw_candidates = [dict(r) async for r in res]
 
+            if not raw_candidates:
+                break
+
+            deduped: dict[str, dict[str, Any]] = {}
+            for row in raw_candidates:
+                rid = str(row.get("id", "")).strip()
+                if not rid:
+                    continue
+                parent_score = parent_scores.get(str(row.get("src_id") or ""), 1.0)
+                raw_edge = max(0.0, min(1.0, float(row.get("edge_score", 0.0) or 0.0)))
+                prop_edge = parent_score * raw_edge
+                if rid not in deduped or prop_edge > float(deduped[rid].get("edge_score", 0.0)):
+                    item = dict(row)
+                    item["edge_score"] = prop_edge
+                    deduped[rid] = item
+
+            candidates = list(deduped.values())
             if not candidates:
                 break
 
@@ -326,10 +352,12 @@ class BiHypoRetriever:
                     continue
                 visited_ids.add(nid)
                 next_frontier.append(nid)
+                f_score = float(node.get("final_score", 0.0))
+                parent_scores[nid] = max(parent_scores.get(nid, 0.0), f_score)
                 prev = collected.get(nid)
-                if prev is None or node.get("final_score", 0.0) > prev.get("final_score", 0.0):
+                if prev is None or f_score > prev.get("final_score", 0.0):
                     collected[nid] = node
-            frontier_ids = next_frontier[:step_limit]
+            frontier_ids = next_frontier[:frontier_limit]
 
         final_nodes = sorted(collected.values(), key=lambda x: x.get("final_score", x.get("combined_score", 0.0)), reverse=True)[:top_k]
         for node in final_nodes:
