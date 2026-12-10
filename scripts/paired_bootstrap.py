@@ -58,11 +58,15 @@ def _bootstrap(diffs: np.ndarray, rng: np.random.Generator) -> dict[str, Any]:
     idx = rng.integers(0, n, size=(N_BOOT, n))
     boot_means = diffs[idx].mean(axis=1)
     lo, hi = np.percentile(boot_means, [2.5, 97.5])
+    n_le = int(np.sum(boot_means <= 0.0))
+    n_ge = int(np.sum(boot_means >= 0.0))
+    p_value = float(min(1.0, 2.0 * (min(n_le, n_ge) + 1) / (N_BOOT + 1)))
     return {
         "n": n,
         "mean_diff": float(diffs.mean()),
         "ci95_low": float(lo),
         "ci95_high": float(hi),
+        "p_value": p_value,
         "significant": bool(lo > 0 or hi < 0),
     }
 
@@ -83,6 +87,13 @@ def main() -> None:
     for m in args.metrics:
         for strat, base in baselines.items():
             results[m][strat] = _bootstrap(_paired_diffs(bihypo, base, m), rng)
+        n_comparisons = sum(1 for st in results[m].values() if st.get("n", 0) > 0)
+        for st in results[m].values():
+            if st.get("n", 0) > 0:
+                p_bonf = float(min(1.0, st["p_value"] * max(1, n_comparisons)))
+                st["n_comparisons"] = n_comparisons
+                st["p_bonferroni"] = p_bonf
+                st["significant_bonferroni"] = bool(p_bonf < 0.05)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -92,7 +103,18 @@ def main() -> None:
     )
     with (out_dir / "paired_bootstrap.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["metric", "baseline", "n", "mean_diff", "ci95_low", "ci95_high", "significant"])
+        w.writerow([
+            "metric",
+            "baseline",
+            "n",
+            "mean_diff",
+            "ci95_low",
+            "ci95_high",
+            "p_value",
+            "p_bonferroni",
+            "significant",
+            "significant_bonferroni",
+        ])
         for m in args.metrics:
             for strat, st in results[m].items():
                 if st.get("n", 0):
@@ -103,7 +125,10 @@ def main() -> None:
                         f"{st['mean_diff']:.4f}",
                         f"{st['ci95_low']:.4f}",
                         f"{st['ci95_high']:.4f}",
+                        f"{st['p_value']:.6g}",
+                        f"{st['p_bonferroni']:.6g}",
                         st["significant"],
+                        st["significant_bonferroni"],
                     ])
 
     print(f"BiHypoRAG vs baselines — paired bootstrap (N={N_BOOT}, seed={SEED})")
@@ -112,8 +137,11 @@ def main() -> None:
         for strat, st in results[m].items():
             if not st.get("n"):
                 continue
-            star = " *" if st["significant"] else "  "
-            print(f"  vs {strat:12s} delta={st['mean_diff']:+.4f}  [{st['ci95_low']:+.4f}, {st['ci95_high']:+.4f}]{star} (n={st['n']})")
+            sig = "**" if st["significant_bonferroni"] else ("* " if st["significant"] else "  ")
+            print(
+                f"  vs {strat:12s} delta={st['mean_diff']:+.4f}  [{st['ci95_low']:+.4f}, {st['ci95_high']:+.4f}]"
+                f"  p={st['p_value']:.4g}  p_bonf={st['p_bonferroni']:.4g} {sig} (n={st['n']})"
+            )
 
 
 if __name__ == "__main__":

@@ -798,6 +798,85 @@ def test_hoprag_stage2_streaming_batches_across_docs(tmp_path, monkeypatch):
     assert first_qd["answerable"][0][2].dtype == np.float32
 
 
+# 22. Post-hoc k-partition aligns queries by ID and uses exact Student's t 95% CI
+def test_kfold_id_aligned_and_student_t_ci():
+    import math
+    from scripts.kfold_analysis import _fold_stats, _t_critical_95
+
+    assert _t_critical_95(4) == pytest.approx(2.776445, rel=1e-4)
+    assert _t_critical_95(1) == pytest.approx(12.706205, rel=1e-4)
+
+    rows = [
+        {"id": f"q{i:02d}", "query": f"query {i}", "exact_match": float(i % 2)}
+        for i in range(10)
+    ]
+    reversed_rows = list(reversed(rows))
+
+    s1 = _fold_stats(rows, k=5, seed=42)["exact_match"]
+    s2 = _fold_stats(reversed_rows, k=5, seed=42)["exact_match"]
+    assert s1["fold_means"] == s2["fold_means"]
+    assert s1["ci95_low"] == pytest.approx(s2["ci95_low"])
+    assert s1["ci95_high"] == pytest.approx(s2["ci95_high"])
+    expected_margin = 2.776445 * s1["std"] / math.sqrt(5)
+    assert (s1["ci95_high"] - s1["mean"]) == pytest.approx(expected_margin, rel=1e-3)
+
+
+# 23. Paired bootstrap computes two-sided p-value and Bonferroni correction
+def test_paired_bootstrap_pvalue_and_bonferroni(tmp_path):
+    import json
+    import sys
+    import numpy as np
+    from scripts.paired_bootstrap import _bootstrap, main as boot_main
+
+    rng = np.random.default_rng(42)
+    pos = _bootstrap(np.full(200, 0.5, dtype=float), rng)
+    assert 0.0 < pos["p_value"] < 0.001
+    assert pos["significant"] is True
+
+    zero = _bootstrap(np.tile([-0.1, 0.1], 100), rng)
+    assert zero["p_value"] > 0.05
+    assert zero["significant"] is False
+
+    bh_file = tmp_path / "bh.json"
+    b1_file = tmp_path / "b1.json"
+    b2_file = tmp_path / "b2.json"
+    out_dir = tmp_path / "out"
+
+    ids = [f"id_{i}" for i in range(60)]
+    bh_file.write_text(
+        json.dumps({"strategy": "bihypo", "details": [{"id": qid, "exact_match": 1.0 if i % 2 == 0 else 0.0} for i, qid in enumerate(ids)]}),
+        encoding="utf-8",
+    )
+    b1_file.write_text(
+        json.dumps({"strategy": "naive", "details": [{"id": qid, "exact_match": 0.0} for qid in ids]}),
+        encoding="utf-8",
+    )
+    b2_file.write_text(
+        json.dumps({"strategy": "hoprag", "details": [{"id": qid, "exact_match": 1.0 if i % 2 == 0 else 0.0} for i, qid in enumerate(ids)]}),
+        encoding="utf-8",
+    )
+
+    old_argv = sys.argv
+    try:
+        sys.argv = [
+            "paired_bootstrap.py",
+            "--bihypo", str(bh_file),
+            "--baselines", str(b1_file), str(b2_file),
+            "--out-dir", str(out_dir),
+            "--metrics", "exact_match",
+        ]
+        boot_main()
+    finally:
+        sys.argv = old_argv
+
+    res = json.loads((out_dir / "paired_bootstrap.json").read_text(encoding="utf-8"))["results"]["exact_match"]
+    assert res["naive"]["n_comparisons"] == 2
+    assert res["naive"]["p_bonferroni"] == pytest.approx(min(1.0, res["naive"]["p_value"] * 2))
+    assert res["naive"]["significant_bonferroni"] is True
+    assert res["hoprag"]["p_bonferroni"] == pytest.approx(min(1.0, res["hoprag"]["p_value"] * 2))
+    assert res["hoprag"]["significant_bonferroni"] is False
+
+
 
 
 
