@@ -695,6 +695,109 @@ def test_hoprag_indexer_caches_openai_client(monkeypatch):
     assert c1 is not c3
 
 
+# 20. HopRAG Stage 2 streaming edge builder keeps exact top-1/cross-doc top-2 in float32
+def test_hoprag_edges_via_chunked_topk_equivalence():
+    import numpy as np
+    from models.hoprag.official_indexer import _edges_via_chunked_topk
+
+    node2q = {
+        # Node 1 (docA): pending p_q1 best matches Node 1 itself (self-loop must skip) or Node 2 (docA, sim=0.9) and Node 3 (docB, sim=0.8), Node 4 (docC, sim=0.6)
+        (1, "docA"): {
+            "pending": [("p_q1", {"alpha"}, [1.0, 0.0, 0.0])],
+            "answerable": [("a_q1_unused", {"zz"}, [1.0, 0.0, 0.0])],
+        },
+        (2, "docA"): {
+            "answerable": [("a_q2", {"alpha"}, [0.9, 0.4, 0.0])],
+        },
+        (3, "docB"): {
+            "answerable": [("a_q3", {"beta"}, [0.8, 0.6, 0.0])],
+        },
+        (4, "docC"): {
+            "answerable": [("a_q4", {"gamma"}, [0.6, 0.8, 0.0])],
+        },
+    }
+    edges_df, a2c_df = _edges_via_chunked_topk(node2q, {}, top_k=4, chunk_size=1)
+    pairs = list(zip(edges_df["node_id_x"].tolist(), edges_df["node_id_y"].tolist(), strict=True))
+    # No self-loop (1, 1); best overall (1, 2) plus cross-doc top-2 (1, 3) and (1, 4)
+    assert (1, 1) not in pairs
+    assert pairs == [(1, 2), (1, 3), (1, 4)]
+    assert edges_df["embedding_x"].iloc[0].dtype == np.float32
+    # a_q1_unused is the only answerable question not referenced in used_q
+    assert a2c_df["question"].tolist() == ["a_q1_unused"]
+    assert a2c_df["embedding"].iloc[0].dtype == np.float32
+
+
+# 21. HopRAG Stage 2 streaming node insertion batches across docs and compacts embeddings
+def test_hoprag_stage2_streaming_batches_across_docs(tmp_path, monkeypatch):
+    import pickle
+    import types
+    import numpy as np
+    from core.config import RAGConfig
+    from models.hoprag.official_indexer import _run_stage2_streaming
+
+    per_doc_dir = tmp_path / "cache_docs"
+    staged_input = tmp_path / "staged"
+    per_doc_dir.mkdir()
+    staged_input.mkdir()
+
+    doc_names = ["Doc_A__1.txt", "Doc_B__2.txt", "Doc_C__3.txt"]
+    for idx, name in enumerate(doc_names, start=1):
+        (staged_input / name).write_text(f"Document {name}\nBody", encoding="utf-8")
+        local_n2q = {
+            (idx, name): (
+                {"text": f"text {idx}", "keywords": ["k"], "embed": [float(idx), 0.0]},
+                {"answerable": [(f"aq{idx}", {"k"}, [float(idx), 0.0])]},
+            )
+        }
+        with open(per_doc_dir / f"{name}.pkl", "wb") as fh:
+            pickle.dump(({}, local_n2q), fh)
+
+    monkeypatch.setattr(RAGConfig, "HOPRAG_NODE_BATCH", 2)
+
+    recorded_batches: list[list[dict]] = []
+    next_id = 100
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def run(self, cypher, params=None):
+            nonlocal next_id
+            assert "source: row.source" in cypher
+            rows = (params or {}).get("rows", [])
+            recorded_batches.append(list(rows))
+            out = []
+            for _ in rows:
+                out.append((next_id,))
+                next_id += 1
+            return out
+
+    class _FakeDriver:
+        def session(self):
+            return _FakeSession()
+
+    created_args: list[tuple[dict, dict]] = []
+    fake_builder = types.SimpleNamespace(
+        driver=_FakeDriver(),
+        label="HO_test",
+        create_edge=lambda n2q, doc2nodes: created_args.append((n2q, doc2nodes)),
+    )
+    fake_cfg = types.SimpleNamespace(neo4j_url="", neo4j_user="", neo4j_password="", neo4j_dbname="neo4j")
+
+    _run_stage2_streaming(fake_builder, per_doc_dir, staged_input, doc_names, fake_cfg)
+
+    # 3 docs batched with batch_size=2 -> 2 Neo4j UNWIND calls instead of 3, each containing source
+    assert [len(b) for b in recorded_batches] == [2, 1]
+    assert all("source" in row for b in recorded_batches for row in b)
+    assert len(created_args) == 1
+    corpus_n2q, _ = created_args[0]
+    first_qd = next(iter(corpus_n2q.values()))
+    assert first_qd["answerable"][0][2].dtype == np.float32
+
+
 
 
 

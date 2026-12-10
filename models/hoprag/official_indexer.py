@@ -387,101 +387,166 @@ def _edges_via_chunked_topk(
     import pandas as pd
 
     _ = docid2nodes
-    data = []
+    p_nids: list[int] = []
+    p_dids: list = []
+    p_qs: list[str] = []
+    p_kws: list[set] = []
+    p_embs_list: list[np.ndarray] = []
+
+    a_nids: list[int] = []
+    a_dids: list = []
+    a_qs: list[str] = []
+    a_kws: list[set] = []
+    a_embs_list: list[np.ndarray] = []
+
     for (node_id, doc_id), qdict in node2questiondict.items():
         for question_label, tuplelist in qdict.items():
-            for qi, tup in enumerate(tuplelist):
-                question, keywords, emb = tup
-                data.append({
-                    "doc_id": doc_id,
-                    "node_id": node_id,
-                    "question_label": question_label,
-                    "question_id": qi,
-                    "embedding": np.asarray(emb, dtype=np.float32),
-                    "question": question,
-                    "keywords": keywords,
-                })
+            if question_label == "pending":
+                for question, keywords, emb in tuplelist:
+                    p_nids.append(int(node_id))
+                    p_dids.append(doc_id)
+                    p_qs.append(question)
+                    p_kws.append(set(keywords))
+                    p_embs_list.append(np.asarray(emb, dtype=np.float32))
+            elif question_label == "answerable":
+                for question, keywords, emb in tuplelist:
+                    a_nids.append(int(node_id))
+                    a_dids.append(doc_id)
+                    a_qs.append(question)
+                    a_kws.append(set(keywords))
+                    a_embs_list.append(np.asarray(emb, dtype=np.float32))
 
-    if not data:
-        return pd.DataFrame(), pd.DataFrame()
+    edge_cols = ["node_id_x", "question_y", "keywords_both", "embedding_x", "node_id_y", "similarity"]
+    a2c_cols = ["doc_id", "node_id", "question", "keywords", "embedding"]
 
-    df = pd.DataFrame(data)
-    answerable_df = df[df["question_label"] == "answerable"].reset_index(drop=True)
-    pending_df = df[df["question_label"] == "pending"].reset_index(drop=True)
-    if len(answerable_df) == 0 or len(pending_df) == 0:
-        return pd.DataFrame(), answerable_df
+    if not a_embs_list:
+        return pd.DataFrame(columns=edge_cols), pd.DataFrame(columns=a2c_cols)
 
-    pending_emb = np.stack(pending_df["embedding"].values).astype(np.float32)
-    answerable_emb = np.stack(answerable_df["embedding"].values).astype(np.float32)
-    actual_k = min(top_k, len(answerable_df))
-    best_a_idx = np.empty((len(pending_df), actual_k), dtype=np.int32)
-    best_a_scores = np.empty((len(pending_df), actual_k), dtype=np.float32)
+    answerable_emb = np.stack(a_embs_list).astype(np.float32, copy=False)
+    a_embs_list.clear()
 
-    for i in range(0, len(pending_df), chunk_size):
-        chunk = pending_emb[i : i + chunk_size]
-        sims = (chunk @ answerable_emb.T).astype(np.float32)
-        if actual_k < sims.shape[1]:
+    if not p_embs_list:
+        abstract2chunk_df = pd.DataFrame(
+            {
+                "doc_id": a_dids,
+                "node_id": a_nids,
+                "question": a_qs,
+                "keywords": a_kws,
+                "embedding": [answerable_emb[ai] for ai in range(len(a_nids))],
+            },
+            columns=a2c_cols,
+        )
+        return pd.DataFrame(columns=edge_cols), abstract2chunk_df
+
+    pending_emb = np.stack(p_embs_list).astype(np.float32, copy=False)
+    p_embs_list.clear()
+
+    n_pending = len(p_nids)
+    n_answerable = len(a_nids)
+    actual_k = min(top_k, n_answerable)
+
+    best1_by_q: dict[str, tuple[float, int, int]] = {}
+    best2_by_q: dict[str, list[tuple[float, int, int]]] = {}
+
+    for start in range(0, n_pending, chunk_size):
+        end = min(start + chunk_size, n_pending)
+        chunk = pending_emb[start:end]
+        sims = (chunk @ answerable_emb.T).astype(np.float32, copy=False)
+        if actual_k < n_answerable:
             idx = np.argpartition(sims, -actual_k, axis=1)[:, -actual_k:]
         else:
-            idx = np.tile(np.arange(sims.shape[1]), (sims.shape[0], 1))
-        scores = np.take_along_axis(sims, idx, axis=1)
-        best_a_idx[i : i + chunk_size] = idx
-        best_a_scores[i : i + chunk_size] = scores
+            idx = np.broadcast_to(np.arange(n_answerable, dtype=np.int32), (end - start, n_answerable))
 
-    p_nids = pending_df["node_id"].values
-    p_dids = pending_df["doc_id"].values
-    p_qs = pending_df["question"].values
-    p_kws = pending_df["keywords"].values
-    p_embs = pending_df["embedding"].values
-    a_nids = answerable_df["node_id"].values
-    a_dids = answerable_df["doc_id"].values
-    a_qs = answerable_df["question"].values
-    a_kws = answerable_df["keywords"].values
+        for local_r in range(end - start):
+            pi = start + local_r
+            p_nid = p_nids[pi]
+            p_did = p_dids[pi]
+            p_q = p_qs[pi]
+            p_kw = p_kws[pi]
+            row_sims = sims[local_r]
+            for ai_raw in idx[local_r]:
+                ai = int(ai_raw)
+                if a_nids[ai] == p_nid:
+                    continue
+                a_kw = a_kws[ai]
+                union_len = len(p_kw | a_kw)
+                sparse_sim = (len(p_kw & a_kw) / union_len) if union_len else 0.0
+                sim = float(row_sims[ai]) + sparse_sim
 
-    edge_rows = []
-    for pi in range(len(pending_df)):
-        p_nid = p_nids[pi]
-        for rank in range(actual_k):
-            ai = int(best_a_idx[pi, rank])
-            a_nid = a_nids[ai]
-            if a_nid == p_nid:
-                continue
-            union_kw = (p_kws[pi] | a_kws[ai]) if (p_kws[pi] or a_kws[ai]) else set()
-            sparse_sim = len(p_kws[pi] & a_kws[ai]) / len(union_kw) if union_kw else 0.0
-            edge_rows.append({
-                "node_id_x": int(p_nid),
-                "node_id_y": int(a_nid),
-                "doc_id_x": p_dids[pi],
-                "doc_id_y": a_dids[ai],
-                "question_x": p_qs[pi],
-                "question_y": a_qs[ai],
-                "keywords_both": union_kw,
-                "embedding_x": p_embs[pi],
-                "similarity": float(best_a_scores[pi, rank]) + sparse_sim,
-            })
+                prev = best1_by_q.get(p_q)
+                if prev is None or sim > prev[0]:
+                    best1_by_q[p_q] = (sim, pi, ai)
 
-    if not edge_rows:
-        return pd.DataFrame(), answerable_df
+                if p_did != a_dids[ai]:
+                    lst = best2_by_q.get(p_q)
+                    if lst is None:
+                        best2_by_q[p_q] = [(sim, pi, ai)]
+                    elif len(lst) < 2 or sim > lst[-1][0]:
+                        lst.append((sim, pi, ai))
+                        lst.sort(key=lambda item: item[0], reverse=True)
+                        if len(lst) > 2:
+                            lst.pop()
+        del chunk, sims, idx
 
-    cartesian = pd.DataFrame(edge_rows)
-    idx1 = cartesian.groupby("question_x")["similarity"].idxmax()
-    cartesian1 = cartesian.loc[idx1].sort_values("similarity", ascending=False).drop_duplicates(
-        subset=["node_id_x", "node_id_y"], keep="first"
+    if not best1_by_q and not best2_by_q:
+        abstract2chunk_df = pd.DataFrame(
+            {
+                "doc_id": a_dids,
+                "node_id": a_nids,
+                "question": a_qs,
+                "keywords": a_kws,
+                "embedding": [answerable_emb[ai] for ai in range(n_answerable)],
+            },
+            columns=a2c_cols,
+        )
+        return pd.DataFrame(columns=edge_cols), abstract2chunk_df
+
+    def _dedup_edges(items: list[tuple[float, int, int]]) -> list[tuple[float, int, int]]:
+        items.sort(key=lambda x: x[0], reverse=True)
+        seen: set[tuple[int, int]] = set()
+        out: list[tuple[float, int, int]] = []
+        for item in items:
+            pair = (p_nids[item[1]], a_nids[item[2]])
+            if pair not in seen:
+                seen.add(pair)
+                out.append(item)
+        return out
+
+    edges1 = _dedup_edges(list(best1_by_q.values()))
+    edges2 = _dedup_edges([item for lst in best2_by_q.values() for item in lst])
+
+    seen_final: set[tuple[int, int]] = set()
+    final_edges: list[tuple[float, int, int]] = []
+    for item in edges1 + edges2:
+        pair = (p_nids[item[1]], a_nids[item[2]])
+        if pair not in seen_final:
+            seen_final.add(pair)
+            final_edges.append(item)
+
+    edges_df = pd.DataFrame(
+        {
+            "node_id_x": [p_nids[pi] for _, pi, _ in final_edges],
+            "question_y": [a_qs[ai] for _, _, ai in final_edges],
+            "keywords_both": [p_kws[pi] | a_kws[ai] for _, pi, ai in final_edges],
+            "embedding_x": [pending_emb[pi] for _, pi, _ in final_edges],
+            "node_id_y": [a_nids[ai] for _, _, ai in final_edges],
+            "similarity": [sim for sim, _, _ in final_edges],
+        },
+        columns=edge_cols,
     )
-    cartesian2 = (
-        cartesian[cartesian["doc_id_x"] != cartesian["doc_id_y"]]
-        .sort_values(["question_x", "similarity"], ascending=[True, False])
-        .groupby("question_x").head(2)
-        .sort_values("similarity", ascending=False)
-        .drop_duplicates(subset=["node_id_x", "node_id_y"], keep="first")
-    )
 
-    cols = ["node_id_x", "question_y", "keywords_both", "embedding_x", "node_id_y", "similarity"]
-    edges_df = pd.concat([cartesian1[cols], cartesian2[cols]], ignore_index=True).drop_duplicates(
-        subset=["node_id_x", "node_id_y"], keep="first"
+    used_q = {a_qs[ai] for _, _, ai in edges1} | {a_qs[ai] for _, _, ai in edges2}
+    unused_ai = [ai for ai, q in enumerate(a_qs) if q not in used_q]
+    abstract2chunk_df = pd.DataFrame(
+        {
+            "doc_id": [a_dids[ai] for ai in unused_ai],
+            "node_id": [a_nids[ai] for ai in unused_ai],
+            "question": [a_qs[ai] for ai in unused_ai],
+            "keywords": [a_kws[ai] for ai in unused_ai],
+            "embedding": [answerable_emb[ai] for ai in unused_ai],
+        },
+        columns=a2c_cols,
     )
-    used_q = set(cartesian1["question_y"].tolist()) | set(cartesian2["question_y"].tolist())
-    abstract2chunk_df = answerable_df[~answerable_df["question"].isin(used_q)]
     return edges_df, abstract2chunk_df
 
 
@@ -540,35 +605,43 @@ def _patch_create_edge_batched() -> None:
             f"CREATE (a)-[r:{edge_name} {{keywords: row.keywords, embed: row.embed, question: row.question}}]->(b)"
         )
 
-        if self.edges is not None and len(self.edges) > 0:
-            p2a_rows = [
-                {
-                    "id1": int(row["node_id_x"]),
-                    "id2": int(row["node_id_y"]),
-                    "keywords": sorted(list(row["keywords_both"])),
-                    "embed": row["embedding_x"].tolist() if hasattr(row["embedding_x"], "tolist") else row["embedding_x"],
-                    "question": row["question_y"],
-                }
-                for _, row in self.edges.iterrows()
-            ]
-            with self.driver.session() as session:
-                for i in range(0, len(p2a_rows), batch_size):
-                    session.run(p2a_query, {"rows": p2a_rows[i : i + batch_size]})
+        total_p2a = len(self.edges) if self.edges is not None else 0
+        total_a2a = len(self.abstract2chunk) if self.abstract2chunk is not None else 0
+        logger.info("HopRAG Stage 2 edge insert: p2a=%d, a2a=%d", total_p2a, total_a2a)
 
-        if self.abstract2chunk is not None and len(self.abstract2chunk) > 0:
-            a2a_rows = [
-                {
-                    "abstract_id": int(docid2nodes[row["doc_id"]][0]),
-                    "id2": int(row["node_id"]),
-                    "keywords": sorted(list(row["keywords"])),
-                    "embed": row["embedding"].tolist() if hasattr(row["embedding"], "tolist") else row["embedding"],
-                    "question": row["question"],
-                }
-                for _, row in self.abstract2chunk.iterrows()
-            ]
+        if total_p2a > 0:
             with self.driver.session() as session:
-                for i in range(0, len(a2a_rows), batch_size):
-                    session.run(a2a_query, {"rows": a2a_rows[i : i + batch_size]})
+                for i in range(0, total_p2a, batch_size):
+                    chunk_df = self.edges.iloc[i : i + batch_size]
+                    p2a_rows = [
+                        {
+                            "id1": int(row["node_id_x"]),
+                            "id2": int(row["node_id_y"]),
+                            "keywords": sorted(list(row["keywords_both"])),
+                            "embed": row["embedding_x"].tolist() if hasattr(row["embedding_x"], "tolist") else row["embedding_x"],
+                            "question": row["question_y"],
+                        }
+                        for _, row in chunk_df.iterrows()
+                    ]
+                    session.run(p2a_query, {"rows": p2a_rows})
+
+        if total_a2a > 0:
+            with self.driver.session() as session:
+                for i in range(0, total_a2a, batch_size):
+                    chunk_df = self.abstract2chunk.iloc[i : i + batch_size]
+                    a2a_rows = [
+                        {
+                            "abstract_id": int(docid2nodes[row["doc_id"]][0]),
+                            "id2": int(row["node_id"]),
+                            "keywords": sorted(list(row["keywords"])),
+                            "embed": row["embedding"].tolist() if hasattr(row["embedding"], "tolist") else row["embedding"],
+                            "question": row["question"],
+                        }
+                        for _, row in chunk_df.iterrows()
+                    ]
+                    session.run(a2a_query, {"rows": a2a_rows})
+
+        logger.info("HopRAG Stage 2 edge insert complete: p2a=%d, a2a=%d", total_p2a, total_a2a)
 
     _batched_create_edge._patched_edge_batched = True  # type: ignore[attr-defined]
     HopBuilder.QABuilder.create_edge = _batched_create_edge
@@ -683,52 +756,58 @@ def _run_stage2_streaming(builder, per_doc_dir: Path, staged_input: Path, doc_li
 
     unwind_insert = (
         f"UNWIND $rows AS row "
-        f"CREATE (n:{builder.label} {{text: row.text, keywords: row.keywords, embed: row.embed}}) "
+        f"CREATE (n:{builder.label} {{text: row.text, keywords: row.keywords, embed: row.embed, source: row.source}}) "
         f"RETURN id(n)"
     )
-    backfill_cypher = "UNWIND $rows AS row MATCH (n) WHERE id(n) = row.id SET n.source = row.source"
     node_batch_size = max(1, RAGConfig.HOPRAG_NODE_BATCH)
 
     corpus_n2q: dict = {}
     corpus_docid2nodes: dict = {}
-    backfill_pairs: list = []
+    pending_rows: list[dict] = []
+    pending_keys: list[tuple] = []
 
-    for doc_id in sorted(doc_list):
-        pkl_file = per_doc_dir / (doc_id + ".pkl")
-        if not pkl_file.exists():
-            raise FileNotFoundError(f"HopRAG Stage 2 missing per-doc cache: {pkl_file}")
-        with open(pkl_file, "rb") as fh:
-            _local_nodes, local_n2q = pickle.load(fh)
+    def _flush_batch(session, chunk_rows: list[dict], chunk_keys: list[tuple]) -> None:
+        batch_ids = [r[0] for r in session.run(unwind_insert, {"rows": chunk_rows})]
+        if len(batch_ids) != len(chunk_rows):
+            raise RuntimeError(f"HopRAG UNWIND returned {len(batch_ids)} IDs for batch of {len(chunk_rows)}")
+        for (did, qdict), real_id in zip(chunk_keys, batch_ids, strict=True):
+            nid = int(real_id)
+            corpus_n2q[(nid, did)] = qdict
+            corpus_docid2nodes.setdefault(did, []).append(nid)
 
-        rows = []
-        key_order = []
-        for (_fake_id, did), (node, questiondict) in local_n2q.items():
-            embed = node["embed"].tolist() if hasattr(node["embed"], "tolist") else node["embed"]
-            rows.append({"text": node["text"], "keywords": node["keywords"], "embed": embed})
-            key_order.append((did, questiondict))
+    sorted_docs = sorted(doc_list)
+    with builder.driver.session() as session:
+        for doc_idx, doc_id in enumerate(sorted_docs, start=1):
+            pkl_file = per_doc_dir / (doc_id + ".pkl")
+            if not pkl_file.exists():
+                raise FileNotFoundError(f"HopRAG Stage 2 missing per-doc cache: {pkl_file}")
+            with open(pkl_file, "rb") as fh:
+                _local_nodes, local_n2q = pickle.load(fh)
 
-        if not rows:
-            continue
+            doc_title = _extract_doc_title(staged_input / doc_id)
+            for (_fake_id, did), (node, questiondict) in local_n2q.items():
+                embed = node["embed"].tolist() if hasattr(node["embed"], "tolist") else node["embed"]
+                compact_qd = {
+                    ql: [(q, set(kw), np.asarray(emb, dtype=np.float32)) for q, kw, emb in tlist]
+                    for ql, tlist in questiondict.items()
+                }
+                pending_rows.append(
+                    {"text": node["text"], "keywords": node["keywords"], "embed": embed, "source": doc_title}
+                )
+                pending_keys.append((did, compact_qd))
 
-        real_ids: list[int] = []
-        with builder.driver.session() as session:
-            for i in range(0, len(rows), node_batch_size):
-                batch = rows[i : i + node_batch_size]
-                batch_ids = [r[0] for r in session.run(unwind_insert, {"rows": batch})]
-                if len(batch_ids) != len(batch):
-                    raise RuntimeError(f"HopRAG UNWIND returned {len(batch_ids)} IDs for batch of {len(batch)}")
-                real_ids.extend(batch_ids)
+            while len(pending_rows) >= node_batch_size:
+                _flush_batch(session, pending_rows[:node_batch_size], pending_keys[:node_batch_size])
+                del pending_rows[:node_batch_size]
+                del pending_keys[:node_batch_size]
 
-        doc_title = _extract_doc_title(staged_input / doc_id)
-        for (did, questiondict), real_id in zip(key_order, real_ids, strict=True):
-            corpus_n2q[(real_id, did)] = questiondict
-            corpus_docid2nodes.setdefault(did, []).append(real_id)
-            backfill_pairs.append({"id": int(real_id), "source": doc_title})
+            if doc_idx % 5000 == 0:
+                logger.info("HopRAG Stage 2 node insert: %d / %d docs", doc_idx, len(sorted_docs))
 
-    if backfill_pairs:
-        with builder.driver.session() as s:
-            for i in range(0, len(backfill_pairs), node_batch_size):
-                s.run(backfill_cypher, {"rows": backfill_pairs[i : i + node_batch_size]})
+        if pending_rows:
+            _flush_batch(session, pending_rows, pending_keys)
+            pending_rows = []
+            pending_keys = []
 
     if corpus_n2q:
         builder.create_edge(corpus_n2q, corpus_docid2nodes)
