@@ -515,27 +515,50 @@ async def test_batched_flush_unlocked_merges_multiple_docs():
     assert executed[1][1]["pairs"] == [{"src_id": "c1", "tgt_id": "c2"}]
 
 
-# 15. HopRAG indexer JSON key validation & case-insensitive recovery
+# 15. HopRAG indexer JSON key validation, retry & case-insensitive recovery
 def test_hoprag_json_key_validation_and_recovery(monkeypatch):
+    from core.config import RAGConfig
     from models.hoprag.official_indexer import _install_openai_patches
 
     fake_tool = types.ModuleType("tool")
+    calls: list[list[dict]] = []
 
     def fake_orig(messages, return_json=True, model=None, max_tokens=4096, keys=None):
         _ = return_json, model, max_tokens, keys
-        payload = messages[-1]["content"]
-        return (messages + [{"role": "assistant", "content": payload}],)
+        calls.append(messages)
+        payload = messages[0]["content"]
+        if payload == "RECOVER_ON_RETRY" and len(calls) >= 2:
+            reply = '{"title": "RetriedTitle"}'
+        else:
+            reply = payload
+        return (messages + [{"role": "assistant", "content": reply}],)
 
     fake_tool._get_chat_completion = fake_orig  # type: ignore[attr-defined]
     fake_tool.txt2obj = json.loads  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tool", fake_tool)
+    monkeypatch.setattr(RAGConfig, "RETRY_COUNT", 3)
 
     _install_openai_patches()
-    val, _hist = fake_tool._get_chat_completion([{"role": "user", "content": '```json\n{"title": "Recovered"}\n```'}], keys=["Title"])
+    val, _hist = fake_tool._get_chat_completion(
+        [{"role": "user", "content": '```json\n{"title": "Recovered"}\n```'}],
+        keys=["Title"],
+    )
     assert val == "Recovered"
 
+    calls.clear()
+    val2, hist2 = fake_tool._get_chat_completion(
+        [{"role": "user", "content": "RECOVER_ON_RETRY"}],
+        keys=["Title"],
+    )
+    assert val2 == "RetriedTitle"
+    assert len(calls) == 2
+    assert "Output ONLY one valid JSON object" in calls[1][-1]["content"]
+    assert hist2[-1]["content"] == '{"title": "RetriedTitle"}'
+
+    calls.clear()
     with pytest.raises(ValueError, match="missing required keys"):
         fake_tool._get_chat_completion([{"role": "user", "content": "{}"}], keys=["Title"])
+    assert len(calls) == 3
 
 
 # 16. HopRAGAdapter._run_coro_sync reuses running main event loop without extra loop/client entries

@@ -125,15 +125,42 @@ def _install_openai_patches() -> None:
                 if len(text) > max_input_chars:
                     messages[i] = {**messages[i], "content": text[:max_input_chars]}
                 break
-        res = orig_get_chat_completion(
-            messages,
-            return_json=return_json,
-            model=model,
-            max_tokens=min(max_tokens, max_output),
-            keys=keys,
-        )
-        if return_json and keys:
-            if isinstance(res, tuple) and len(res) == len(keys) + 1:
+        if not (return_json and keys):
+            return orig_get_chat_completion(
+                messages,
+                return_json=return_json,
+                model=model,
+                max_tokens=min(max_tokens, max_output),
+                keys=keys,
+            )
+
+        attempts = max(1, RAGConfig.RETRY_COUNT)
+        for attempt in range(attempts):
+            attempt_messages = list(messages)
+            if attempt > 0:
+                attempt_messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Output ONLY one valid JSON object containing the exact key(s): {keys!r}.",
+                    }
+                )
+            try:
+                res = orig_get_chat_completion(
+                    attempt_messages,
+                    return_json=return_json,
+                    model=model,
+                    max_tokens=min(max_tokens, max_output),
+                    keys=keys,
+                )
+            except (json.JSONDecodeError, ValueError, TypeError):
+                if attempt + 1 >= attempts:
+                    raise
+                continue
+            if (
+                isinstance(res, tuple)
+                and len(res) == len(keys) + 1
+                and all(v is not None for v in res[:-1])
+            ):
                 return res
             chat_history = res[-1] if isinstance(res, tuple) and res else None
             assistant_text = (
@@ -141,13 +168,15 @@ def _install_openai_patches() -> None:
                 if isinstance(chat_history, list) and chat_history and isinstance(chat_history[-1], dict)
                 else ""
             )
-            obj = _parse_json_strict(assistant_text)
+            try:
+                obj = _parse_json_strict(assistant_text)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                obj = None
             if isinstance(obj, dict):
                 lower_map = {str(k).lower(): v for k, v in obj.items()}
                 if all(str(k).lower() in lower_map for k in keys):
                     return (*[lower_map[str(k).lower()] for k in keys], chat_history)
-            raise ValueError(f"HopRAG JSON response missing required keys {keys!r}")
-        return res
+        raise ValueError(f"HopRAG JSON response missing required keys {keys!r}")
 
     tool._get_chat_completion = _capped_get_chat_completion
     tool.txt2obj = _parse_json_strict
