@@ -877,6 +877,79 @@ def test_paired_bootstrap_pvalue_and_bonferroni(tmp_path):
     assert res["hoprag"]["significant_bonferroni"] is False
 
 
+# 24. MS-GraphRAG adapter caches LocalSearch engine once across queries
+@pytest.mark.asyncio
+async def test_ms_graphrag_caches_local_search_engine_across_queries(tmp_path, monkeypatch):
+    import sys
+    import types
+    import pandas as pd
+    import models.ms_graphrag.official_indexer as ms_idx
+    from models.ms_graphrag.ms_adapter import MSGraphRAGAdapter
+
+    monkeypatch.setattr(ms_idx, "_OUTPUT_ROOT", tmp_path)
+    adapter = MSGraphRAGAdapter(corpus_tag="unit_cache")
+
+    docs_df = pd.DataFrame([{"id": "d1", "title": "Doc_1__abcd1234.txt", "text": "Title: Doc One\nBody"}])
+    tu_df = pd.DataFrame([{"human_readable_id": 7, "document_id": "d1"}])
+    empty_df = pd.DataFrame()
+    table_map = {
+        "entities": empty_df,
+        "communities": empty_df,
+        "community_reports": empty_df,
+        "text_units": tu_df,
+        "relationships": empty_df,
+        "documents": docs_df,
+    }
+    adapter._read_parquet = lambda name: table_map[name]  # type: ignore[method-assign]
+
+    build_calls = 0
+    search_queries: list[str] = []
+
+    class _FakeEngine:
+        async def search(self, query: str):
+            search_queries.append(query)
+            return types.SimpleNamespace(
+                response=f"answer:{query}",
+                context_data={"sources": pd.DataFrame([{"id": "7", "text": "ctx text"}])},
+            )
+
+    def fake_get_engine(**_kw):
+        nonlocal build_calls
+        build_calls += 1
+        return _FakeEngine()
+
+    fake_modules = {
+        "graphrag": types.ModuleType("graphrag"),
+        "graphrag.config": types.ModuleType("graphrag.config"),
+        "graphrag.config.embeddings": types.SimpleNamespace(entity_description_embedding="ent_desc"),
+        "graphrag.logger": types.ModuleType("graphrag.logger"),
+        "graphrag.logger.standard_logging": types.SimpleNamespace(init_loggers=lambda **_kw: None),
+        "graphrag.query": types.ModuleType("graphrag.query"),
+        "graphrag.query.factory": types.SimpleNamespace(get_local_search_engine=fake_get_engine),
+        "graphrag.query.indexer_adapters": types.SimpleNamespace(
+            read_indexer_entities=lambda *a: [],
+            read_indexer_relationships=lambda *a: [],
+            read_indexer_reports=lambda *a: [],
+            read_indexer_text_units=lambda *a: [],
+        ),
+        "graphrag.utils": types.ModuleType("graphrag.utils"),
+        "graphrag.utils.api": types.SimpleNamespace(
+            get_embedding_store=lambda **_kw: object(),
+            load_search_prompt=lambda *_a: "prompt",
+        ),
+    }
+    for name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    ans1, src1, _ = await adapter.local_search("q1")
+    ans2, src2, _ = await adapter.local_search("q2")
+
+    assert build_calls == 1
+    assert search_queries == ["q1", "q2"]
+    assert ans1 == "answer:q1" and ans2 == "answer:q2"
+    assert src1[0]["doc"] == "Doc One" and src2[0]["doc"] == "Doc One"
+
+
 
 
 

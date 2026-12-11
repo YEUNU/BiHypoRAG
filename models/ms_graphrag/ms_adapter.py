@@ -22,6 +22,7 @@ class MSGraphRAGAdapter:
         self._documents: Optional[pd.DataFrame] = None
         self._doc_id_to_title: Optional[dict[str, str]] = None
         self._short_id_to_doc_id: Optional[dict[str, str]] = None
+        self._search_engine: Optional[Any] = None
 
     def _read_parquet(self, name: str) -> pd.DataFrame:
         path = self.output_dir / f"{name}.parquet"
@@ -84,24 +85,48 @@ class MSGraphRAGAdapter:
             })
         return sources
 
-    async def local_search(self, query: str) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-        import graphrag.api as gapi
+    def _ensure_search_engine(self) -> Any:
+        if self._search_engine is not None:
+            return self._search_engine
+
+        from graphrag.config.embeddings import entity_description_embedding
+        from graphrag.logger.standard_logging import init_loggers
+        from graphrag.query.factory import get_local_search_engine
+        from graphrag.query.indexer_adapters import (
+            read_indexer_entities,
+            read_indexer_relationships,
+            read_indexer_reports,
+            read_indexer_text_units,
+        )
+        from graphrag.utils.api import get_embedding_store, load_search_prompt
 
         self._ensure_loaded()
-        response, context_data = await gapi.local_search(
-            config=self._config,
-            entities=self._entities,
-            communities=self._communities,
-            community_reports=self._community_reports,
-            text_units=self._text_units,
-            relationships=self._relationships,
-            covariates=None,
-            community_level=2,
-            response_type="single concise answer",
-            query=query,
+        init_loggers(config=self._config, verbose=False, filename="query.log")
+        description_embedding_store = get_embedding_store(
+            config=self._config.vector_store,
+            embedding_name=entity_description_embedding,
         )
-        answer = str(response or "").strip()
-        sources = self._extract_sources(context_data)
+        community_level = 2
+        prompt = load_search_prompt(self._config.local_search.prompt)
+        self._search_engine = get_local_search_engine(
+            config=self._config,
+            reports=read_indexer_reports(self._community_reports, self._communities, community_level),
+            text_units=read_indexer_text_units(self._text_units),
+            entities=read_indexer_entities(self._entities, self._communities, community_level),
+            relationships=read_indexer_relationships(self._relationships),
+            covariates={"claims": []},
+            description_embedding_store=description_embedding_store,
+            response_type="single concise answer",
+            system_prompt=prompt,
+            callbacks=[],
+        )
+        return self._search_engine
+
+    async def local_search(self, query: str) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+        engine = self._ensure_search_engine()
+        result = await engine.search(query=query)
+        answer = str(result.response or "").strip()
+        sources = self._extract_sources(result.context_data)
         trace = [{"step": "ms_local_search_api"}]
         return answer, sources, trace
 
