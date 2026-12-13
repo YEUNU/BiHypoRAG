@@ -903,6 +903,7 @@ async def test_ms_graphrag_caches_local_search_engine_across_queries(tmp_path, m
     adapter._read_parquet = lambda name: table_map[name]  # type: ignore[method-assign]
 
     build_calls = 0
+    captured_prompts: list[str] = []
     search_queries: list[str] = []
 
     class _FakeEngine:
@@ -913,9 +914,10 @@ async def test_ms_graphrag_caches_local_search_engine_across_queries(tmp_path, m
                 context_data={"sources": pd.DataFrame([{"id": "7", "text": "ctx text"}])},
             )
 
-    def fake_get_engine(**_kw):
+    def fake_get_engine(**kw):
         nonlocal build_calls
         build_calls += 1
+        captured_prompts.append(kw["system_prompt"])
         return _FakeEngine()
 
     fake_modules = {
@@ -935,16 +937,22 @@ async def test_ms_graphrag_caches_local_search_engine_across_queries(tmp_path, m
         "graphrag.utils": types.ModuleType("graphrag.utils"),
         "graphrag.utils.api": types.SimpleNamespace(
             get_embedding_store=lambda **_kw: object(),
-            load_search_prompt=lambda *_a: "prompt",
         ),
     }
     for name, mod in fake_modules.items():
         monkeypatch.setitem(sys.modules, name, mod)
 
+    from utils.prompts import MS_GRAPHRAG_LOCAL_SYSTEM_PROMPT
+
     ans1, src1, _ = await adapter.local_search("q1")
     ans2, src2, _ = await adapter.local_search("q2")
 
     assert build_calls == 1
+    assert captured_prompts == [MS_GRAPHRAG_LOCAL_SYSTEM_PROMPT]
+    formatted = captured_prompts[0].format(context_data="tbl", response_type="single concise answer")
+    assert "Output ONLY the short, direct answer" in formatted
+    assert "without full-sentence explanation" in formatted
+    assert "[Data: ...] citations" in formatted
     assert search_queries == ["q1", "q2"]
     assert ans1 == "answer:q1" and ans2 == "answer:q2"
     assert src1[0]["doc"] == "Doc One" and src2[0]["doc"] == "Doc One"

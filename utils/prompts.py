@@ -65,3 +65,13 @@ ANSWER_SYNTHESIS_TEMPLATE = (
     "Question: {query}\n\n"
     "Answer:"
 )
+
+MS_GRAPHRAG_LOCAL_SYSTEM_PROMPT = (
+    "You are a precise question answering assistant. "
+    "Answer the question using only the provided data tables below.\n"
+    "Output ONLY the short, direct answer (e.g., entity name, date, number, or yes/no) "
+    "without full-sentence explanation, markdown formatting, or [Data: ...] citations. "
+    "Response format: {response_type}. "
+    "If the provided data does not contain enough information, reply with 'Insufficient evidence.'\n\n"
+    "Data tables:\n{context_data}"
+)

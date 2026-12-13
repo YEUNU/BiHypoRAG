@@ -5,6 +5,7 @@ from typing import Any, Optional
 import pandas as pd
 
 from models.ms_graphrag.official_indexer import build_config, input_dir_for, output_dir_for
+from utils.prompts import MS_GRAPHRAG_LOCAL_SYSTEM_PROMPT
 
 
 class MSGraphRAGAdapter:
@@ -98,7 +99,7 @@ class MSGraphRAGAdapter:
             read_indexer_reports,
             read_indexer_text_units,
         )
-        from graphrag.utils.api import get_embedding_store, load_search_prompt
+        from graphrag.utils.api import get_embedding_store
 
         self._ensure_loaded()
         init_loggers(config=self._config, verbose=False, filename="query.log")
@@ -107,7 +108,6 @@ class MSGraphRAGAdapter:
             embedding_name=entity_description_embedding,
         )
         community_level = 2
-        prompt = load_search_prompt(self._config.local_search.prompt)
         self._search_engine = get_local_search_engine(
             config=self._config,
             reports=read_indexer_reports(self._community_reports, self._communities, community_level),
@@ -117,7 +117,7 @@ class MSGraphRAGAdapter:
             covariates={"claims": []},
             description_embedding_store=description_embedding_store,
             response_type="single concise answer",
-            system_prompt=prompt,
+            system_prompt=MS_GRAPHRAG_LOCAL_SYSTEM_PROMPT,
             callbacks=[],
         )
         return self._search_engine
