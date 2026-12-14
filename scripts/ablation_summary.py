@@ -190,6 +190,9 @@ def compute_ablation_summary(exp_dir: Path, ablation_dir: Path) -> dict[str, Any
             ("A4_single_pass_vs_A1_base", "A4_single_pass_graph", "A1_base_body_only"),
             ("A2_bridge_vs_A1_base", "A2_base_plus_bridge", "A1_base_body_only"),
             ("A4_single_pass_vs_A3_three_ch", "A4_single_pass_graph", "A3_three_ch_no_graph"),
+            ("A4_sp_directional_vs_S1_sp_no_hop", "A4_single_pass_graph", "S1_sp_no_hop_next_only"),
+            ("A4_sp_directional_vs_S2_sp_body_knn", "A4_single_pass_graph", "S2_sp_hop_body_knn"),
+            ("A4_sp_directional_vs_S3_sp_sym_qplus", "A4_single_pass_graph", "S3_sp_hop_sym_qplus"),
         ]
         pairwise: dict[str, Any] = {}
         for label, left, right in pairwise_pairs:
