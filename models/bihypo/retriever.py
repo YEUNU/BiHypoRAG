@@ -232,7 +232,8 @@ class BiHypoRetriever:
                     specs.append((idx, "q_minus", limit_full, qw * RAGConfig.CHANNEL_Q_MINUS_WEIGHT))
                     specs.append((idx, "body", limit_body, qw * RAGConfig.CHANNEL_BODY_WEIGHT))
                 else:
-                    specs.append((idx, "body", limit_full, qw))
+                    body_w = RAGConfig.CHANNEL_BODY_WEIGHT if RAGConfig.ABLATION_Q_PLUS else 1.0
+                    specs.append((idx, "body", limit_full, qw * body_w))
                 if RAGConfig.ABLATION_Q_PLUS:
                     specs.append((idx, "q_plus", limit_body, qw * RAGConfig.CHANNEL_Q_PLUS_WEIGHT))
 
@@ -260,20 +261,37 @@ class BiHypoRetriever:
         return build_context_from_nodes(final_nodes), final_nodes
 
     def _build_traversal_cypher(self) -> str:
+        edge_types: list[str] = []
+        if RAGConfig.USE_NEXT_EDGES:
+            edge_types.append("NEXT")
+        if RAGConfig.USE_HOP_EDGES:
+            edge_types.append("HOP")
+        if not edge_types:
+            return ""
+
         chunk_label = self.indexer.chunk_label
-        if RAGConfig.BIDIRECTIONAL_NEXT:
-            rel = "-[r:NEXT|HOP]-"
-            dir_filter = "\n              AND (type(r) = 'NEXT' OR startNode(r) = src)"
+        has_next = "NEXT" in edge_types
+        has_hop = "HOP" in edge_types
+        rel_types = "|".join(edge_types)
+        if has_next and RAGConfig.BIDIRECTIONAL_NEXT:
+            rel = f"-[r:{rel_types}]-"
+            dir_filter = "\n              AND (type(r) = 'NEXT' OR startNode(r) = src)" if has_hop else ""
         else:
-            rel = "-[r:NEXT|HOP]->"
+            rel = f"-[r:{rel_types}]->"
             dir_filter = ""
+
+        if RAGConfig.USE_WEIGHTED_HOP:
+            score_expr = "max(coalesce(r.score, $next_edge_score)) AS edge_score"
+            order_clause = "\n            ORDER BY edge_score DESC"
+        else:
+            score_expr = "1.0 AS edge_score"
+            order_clause = ""
 
         return f"""
             UNWIND $frontier_ids AS src_id
             MATCH (src:{chunk_label} {{id: src_id}}){rel}(related:{chunk_label})
             WHERE NOT related.id IN $visited_ids{dir_filter}
-            WITH related, src_id, max(coalesce(r.score, $next_edge_score)) AS edge_score, collect(DISTINCT type(r))[0] AS edge_type
-            ORDER BY edge_score DESC
+            WITH related, src_id, {score_expr}, collect(DISTINCT type(r))[0] AS edge_type{order_clause}
             LIMIT $limit
             RETURN related.id AS id, related.title AS title, related.sent_id AS sent_id,
                    related.text AS text, related.source AS source,
@@ -310,6 +328,8 @@ class BiHypoRetriever:
 
         step_limit = max(RAGConfig.GRAPH_SEARCH_LIMIT, top_k * 6)
         cypher = self._build_traversal_cypher()
+        if not cypher:
+            frontier_ids = []
 
         for hop_index in range(depth):
             if not frontier_ids:
@@ -447,7 +467,10 @@ class BiHypoRetriever:
 
     async def bridge_graph_search(self, query: str, depth: int = 1, top_k: int = 10) -> tuple[str, list[dict[str, Any]]]:
         pool_k = max(top_k, RAGConfig.BRIDGE_POOL_LIMIT)
-        _, p1_raw = await self.graph_search(query, depth=depth, top_k=pool_k)
+        if depth > 0:
+            _, p1_raw = await self.graph_search(query, depth=depth, top_k=pool_k)
+        else:
+            _, p1_raw = await self.retrieve(query, top_k=pool_k)
         p1_dedup = self._dedup_by_document(p1_raw, top_k=top_k)
         if not p1_dedup:
             return "", []
@@ -458,9 +481,14 @@ class BiHypoRetriever:
 
         if follow_ups:
             followup_k = max(top_k, RAGConfig.BRIDGE_FOLLOWUP_LIMIT)
-            p2_batches = await asyncio.gather(
-                *[self.graph_search(fq, depth=depth, top_k=followup_k) for fq in follow_ups]
-            )
+            if depth > 0:
+                p2_batches = await asyncio.gather(
+                    *[self.graph_search(fq, depth=depth, top_k=followup_k) for fq in follow_ups]
+                )
+            else:
+                p2_batches = await asyncio.gather(
+                    *[self.retrieve(fq, top_k=followup_k) for fq in follow_ups]
+                )
             k_rrf = float(max(1, RAGConfig.BRIDGE_RRF_K))
             w_bridge = float(RAGConfig.BRIDGE_FOLLOWUP_WEIGHT)
             p1_scores: dict[str, float] = {}

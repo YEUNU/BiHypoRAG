@@ -958,6 +958,130 @@ async def test_ms_graphrag_caches_local_search_engine_across_queries(tmp_path, m
     assert src1[0]["doc"] == "Doc One" and src2[0]["doc"] == "Doc One"
 
 
+# 25. Bridge expansion with GRAPH_HOP_DEPTH=0 calls retrieve() instead of graph_search() (Base + Bridge control)
+@pytest.mark.asyncio
+async def test_bridge_expansion_without_graph_uses_retrieve(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "GRAPH_HOP_DEPTH", 0)
+    monkeypatch.setattr(RAGConfig, "ENABLE_BRIDGE_EXPANSION", True)
+    monkeypatch.setattr(RAGConfig, "NEXT_CONTEXT_WINDOW", 0)
+
+    rag = GraphRAG(strategy="bihypo")
+    retrieve_calls: list[str] = []
+    graph_calls: list[str] = []
+
+    async def fake_retrieve(query: str, top_k: int = 10, query_embedding=None):
+        _ = top_k, query_embedding
+        retrieve_calls.append(query)
+        return "ctx", [{"id": f"id_{len(retrieve_calls)}", "title": f"Doc_{len(retrieve_calls)}", "sent_id": 0, "text": "body"}]
+
+    async def fake_graph_search(query: str, depth: int = 1, top_k: int = 10):
+        _ = depth, top_k
+        graph_calls.append(query)
+        return "gctx", []
+
+    rag.retriever.retrieve = fake_retrieve  # type: ignore[method-assign]
+    rag.retriever.graph_search = fake_graph_search  # type: ignore[method-assign]
+    rag.retriever._generate_bridge_queries = AsyncMock(return_value=["follow up q"])  # type: ignore[method-assign]
+    rag.llm.generate_response = AsyncMock(return_value="final answer")
+
+    ans, _sources, _trace = await rag.run_workflow("root query")
+    assert ans == "final answer"
+    assert retrieve_calls == ["root query", "follow up q"]
+    assert graph_calls == []
+
+
+# 26. Body kNN HOP edges (HOP_TARGET=body) use body_vector_index without query-mode embeddings
+@pytest.mark.asyncio
+async def test_body_knn_hop_edges_without_q_plus(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "HOP_TARGET", "body")
+    monkeypatch.setattr(RAGConfig, "ABLATION_Q_PLUS", False)
+    monkeypatch.setattr(RAGConfig, "HOP_LINK_LIMIT", 2)
+
+    rag = GraphRAG(strategy="bihypo")
+    rag.indexer.wait_for_indexes_online = AsyncMock()  # type: ignore[method-assign]
+    rag.llm.get_embeddings = AsyncMock()
+
+    seen_indexes: list[str] = []
+    inserted_edges: list[dict] = []
+
+    async def fake_retry(query: str, params=None):
+        p = params or {}
+        if "MATCH (c:" in query:
+            if p.get("skip", 0) == 0:
+                return [{"id": "c1", "source": "doc1.txt", "body_embed": [1.0, 0.0]}]
+            return []
+        if "db.index.vector.queryNodes" in query:
+            seen_indexes.append(p["index"])
+            return [{"id": "c2", "text": "T2", "score": 0.91}, {"id": "c3", "text": "T3", "score": 0.77}]
+        if "MERGE (src)-[r:HOP]->(tgt)" in query:
+            inserted_edges.extend(p["edges"])
+            return []
+        return []
+
+    rag.indexer.retry_query = fake_retry  # type: ignore[method-assign]
+    await rag.indexer.build_all_hop_edges()
+
+    rag.llm.get_embeddings.assert_not_awaited()
+    assert seen_indexes == [rag.indexer.body_vector_index]
+    assert inserted_edges == [{"src_id": "c1", "tgt_id": "c2", "score": 0.91}, {"src_id": "c1", "tgt_id": "c3", "score": 0.77}]
+
+
+# 27. Traversal edge type toggles (USE_HOP_EDGES, USE_NEXT_EDGES, USE_WEIGHTED_HOP)
+def test_traversal_cypher_edge_and_weight_toggles(monkeypatch):
+    rag = GraphRAG(strategy="bihypo")
+
+    monkeypatch.setattr(RAGConfig, "BIDIRECTIONAL_NEXT", True)
+    monkeypatch.setattr(RAGConfig, "USE_HOP_EDGES", False)
+    monkeypatch.setattr(RAGConfig, "USE_NEXT_EDGES", True)
+    monkeypatch.setattr(RAGConfig, "USE_WEIGHTED_HOP", True)
+    cypher_next = rag.retriever._build_traversal_cypher()  # noqa: SLF001
+    assert "-[r:NEXT]-" in cypher_next
+    assert "HOP" not in cypher_next
+    assert "ORDER BY edge_score DESC" in cypher_next
+
+    monkeypatch.setattr(RAGConfig, "USE_HOP_EDGES", True)
+    monkeypatch.setattr(RAGConfig, "USE_NEXT_EDGES", False)
+    monkeypatch.setattr(RAGConfig, "USE_WEIGHTED_HOP", False)
+    cypher_hop_unweighted = rag.retriever._build_traversal_cypher()  # noqa: SLF001
+    assert "-[r:HOP]->" in cypher_hop_unweighted
+    assert "NEXT" not in cypher_hop_unweighted
+    assert "1.0 AS edge_score" in cypher_hop_unweighted
+    assert "ORDER BY edge_score DESC" not in cypher_hop_unweighted
+
+    monkeypatch.setattr(RAGConfig, "USE_HOP_EDGES", False)
+    monkeypatch.setattr(RAGConfig, "USE_NEXT_EDGES", False)
+    assert rag.retriever._build_traversal_cypher() == ""  # noqa: SLF001
+
+
+# 28. ABLATION_Q_MINUS=False + ABLATION_Q_PLUS=True keeps CHANNEL_BODY_WEIGHT for body channel
+@pytest.mark.asyncio
+async def test_retrieve_body_plus_qplus_channel_weights(monkeypatch):
+    monkeypatch.setattr(RAGConfig, "ENABLE_QUERY_REWRITE", False)
+    monkeypatch.setattr(RAGConfig, "HYPO_CHANNEL_VARIANT", "full")
+    monkeypatch.setattr(RAGConfig, "ABLATION_Q_MINUS", False)
+    monkeypatch.setattr(RAGConfig, "ABLATION_Q_PLUS", True)
+    monkeypatch.setattr(RAGConfig, "CHANNEL_BODY_WEIGHT", 0.45)
+    monkeypatch.setattr(RAGConfig, "CHANNEL_Q_PLUS_WEIGHT", 0.10)
+
+    rag = GraphRAG(strategy="bihypo")
+    rag.llm.get_embeddings = AsyncMock(return_value=[[1.0, 0.0]])
+
+    called_channels: list[str] = []
+
+    async def fake_hybrid(query: str, limit: int, channel: str = "body", query_embedding=None):
+        _ = query, limit, query_embedding
+        called_channels.append(channel)
+        return [{"id": f"{channel}_1", "title": f"Doc_{channel}", "sent_id": 0, "text": channel, "vector_score": 0.8}]
+
+    rag.retriever.hybrid_candidates = fake_hybrid  # type: ignore[method-assign]
+    _, nodes = await rag.retrieve("test query", top_k=2)
+
+    assert called_channels == ["body", "q_plus"]
+    by_id = {n["id"]: n for n in nodes}
+    assert by_id["body_1"]["rrf_score"] > by_id["q_plus_1"]["rrf_score"] * 4.0
+
+
+
 
 
 

@@ -250,6 +250,20 @@ class BiHypoIndexer:
         return doc_id
 
     async def _find_hop_candidates(self, hop_src: dict[str, Any]) -> list[dict[str, Any]]:
+        if RAGConfig.HOP_TARGET == "body":
+            embed = hop_src.get("body_embed")
+            if not embed:
+                return []
+            return await self.retry_query(
+                """
+                CALL db.index.vector.queryNodes($index, $k, $embed)
+                YIELD node, score
+                WHERE node.id <> $src_id AND node.source <> $src_source AND node.body_embedding IS NOT NULL
+                RETURN node.id AS id, node.text AS text, score
+                """,
+                {"index": self.body_vector_index, "k": RAGConfig.HOP_CANDIDATE_K, "embed": embed, "src_id": hop_src["id"], "src_source": hop_src["source"]},
+            )
+
         if RAGConfig.HOP_TARGET == "q_plus":
             embed = hop_src.get("q_plus_embed")
             if not embed:
@@ -293,7 +307,7 @@ class BiHypoIndexer:
         return sorted(merged.values(), key=lambda x: x["score"], reverse=True)
 
     async def _process_hop_wave(self, wave: list[dict[str, Any]], sem: asyncio.Semaphore) -> list[dict[str, Any]]:
-        if RAGConfig.HOP_TARGET != "q_plus":
+        if RAGConfig.HOP_TARGET not in ("q_plus", "body"):
             texts = [" ".join(src.get("q_plus", [])).strip() for src in wave]
             valid_idx = [i for i, t in enumerate(texts) if t]
             if valid_idx:
@@ -305,6 +319,7 @@ class BiHypoIndexer:
         async def _one(hop_src: dict[str, Any]) -> list[dict[str, Any]]:
             async with sem:
                 candidates = await self._find_hop_candidates(hop_src)
+                hop_src.pop("body_embed", None)
                 hop_src.pop("q_plus_embed", None)
                 hop_src.pop("q_plus_query_embed", None)
                 if not candidates:
@@ -348,33 +363,46 @@ class BiHypoIndexer:
             await asyncio.sleep(0.5)
 
     async def build_all_hop_edges(self) -> None:
-        if not RAGConfig.ABLATION_Q_PLUS:
+        is_body_knn = RAGConfig.HOP_TARGET == "body"
+        if not is_body_knn and not RAGConfig.ABLATION_Q_PLUS:
             return
         await self.wait_for_indexes_online()
         sem = asyncio.Semaphore(max(1, RAGConfig.HOP_CONCURRENCY))
         page_size = max(100, RAGConfig.HOP_PAGE_SIZE)
         wave_size = max(1, RAGConfig.HOP_GATHER_WAVE)
         include_qp_vec = RAGConfig.HOP_TARGET == "q_plus"
-        ret_embed = ", c.q_plus_embedding AS q_plus_embed" if include_qp_vec else ""
         skip = 0
         while True:
-            rows = await self.retry_query(
-                f"""
-                MATCH (c:{self.chunk_label})
-                WHERE c.q_plus_embedding IS NOT NULL AND c.q_plus_text IS NOT NULL AND c.q_plus_text <> ''
-                RETURN c.id AS id, c.source AS source, c.q_plus_text AS q_plus_text{ret_embed}
-                ORDER BY c.id SKIP $skip LIMIT $limit
-                """,
-                {"skip": skip, "limit": page_size},
-            )
+            if is_body_knn:
+                rows = await self.retry_query(
+                    f"""
+                    MATCH (c:{self.chunk_label})
+                    WHERE c.body_embedding IS NOT NULL
+                    RETURN c.id AS id, c.source AS source, c.body_embedding AS body_embed
+                    ORDER BY c.id SKIP $skip LIMIT $limit
+                    """,
+                    {"skip": skip, "limit": page_size},
+                )
+            else:
+                ret_embed = ", c.q_plus_embedding AS q_plus_embed" if include_qp_vec else ""
+                rows = await self.retry_query(
+                    f"""
+                    MATCH (c:{self.chunk_label})
+                    WHERE c.q_plus_embedding IS NOT NULL AND c.q_plus_text IS NOT NULL AND c.q_plus_text <> ''
+                    RETURN c.id AS id, c.source AS source, c.q_plus_text AS q_plus_text{ret_embed}
+                    ORDER BY c.id SKIP $skip LIMIT $limit
+                    """,
+                    {"skip": skip, "limit": page_size},
+                )
             if not rows:
                 break
             items = [
                 {
                     "id": r["id"],
                     "source": r["source"],
+                    "body_embed": r.get("body_embed"),
                     "q_plus_embed": r.get("q_plus_embed"),
-                    "q_plus": [r["q_plus_text"]],
+                    "q_plus": [r["q_plus_text"]] if r.get("q_plus_text") else [],
                 }
                 for r in rows
             ]

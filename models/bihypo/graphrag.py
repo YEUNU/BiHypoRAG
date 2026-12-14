@@ -84,7 +84,7 @@ class GraphRAG:
         depth = RAGConfig.GRAPH_HOP_DEPTH
         top_k = RAGConfig.DEFAULT_TOP_K
 
-        if depth > 0:
+        if depth > 0 or RAGConfig.ENABLE_BRIDGE_EXPANSION:
             context, nodes = await self.graph_search(user_query, depth=depth, top_k=top_k)
         else:
             context, nodes = await self.retrieve(user_query, top_k=top_k)

@@ -124,6 +124,9 @@ class RAGConfig:
     ABLATION_Q_MINUS = _env_bool("RAG_ABLATION_Q_MINUS", True)
     ABLATION_Q_PLUS = _env_bool("RAG_ABLATION_Q_PLUS", True)
     HYPO_CHANNEL_VARIANT = _env_str("RAG_HYPO_CHANNEL_VARIANT", "full").lower() or "full"
+    USE_HOP_EDGES = _env_bool("RAG_USE_HOP_EDGES", True)
+    USE_NEXT_EDGES = _env_bool("RAG_USE_NEXT_EDGES", True)
+    USE_WEIGHTED_HOP = _env_bool("RAG_USE_WEIGHTED_HOP", True)
 
     # --- Benchmark Runner ---
     BENCHMARK_CONCURRENCY = _env_int("RAG_BENCHMARK_CONCURRENCY", 4)
@@ -187,6 +190,9 @@ class RAGConfig:
             "ABLATION_Q_MINUS": cls.ABLATION_Q_MINUS,
             "ABLATION_Q_PLUS": cls.ABLATION_Q_PLUS,
             "HYPO_CHANNEL_VARIANT": cls.HYPO_CHANNEL_VARIANT,
+            "USE_HOP_EDGES": cls.USE_HOP_EDGES,
+            "USE_NEXT_EDGES": cls.USE_NEXT_EDGES,
+            "USE_WEIGHTED_HOP": cls.USE_WEIGHTED_HOP,
             "LLM_TEMPERATURE": cls.LLM_TEMPERATURE,
             "LLM_SEED": cls.LLM_SEED,
         }

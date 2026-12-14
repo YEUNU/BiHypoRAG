@@ -43,6 +43,7 @@ async def test_run_workflow_branches_and_empty_context(monkeypatch):
     rag.retrieve.assert_not_awaited()
 
     monkeypatch.setattr(RAGConfig, "GRAPH_HOP_DEPTH", 0)
+    monkeypatch.setattr(RAGConfig, "ENABLE_BRIDGE_EXPANSION", False)
     await rag.run_workflow("Who directed Inception?")
     rag.retrieve.assert_awaited_once()
 
