@@ -1,22 +1,24 @@
 # BiHypoRAG
 
-방향성 가상 질의 브리지 그래프(Bidirectional Hypothetical-Query Bridge Graph) 기반 멀티홉 질의응답 RAG 프레임워크입니다. 한국정보처리학회논문지(KTSDE) 초청 확장판 연구·실험을 위해 설계되었으며, 별도 재순위(reranker) 모델이나 임의의 임계치 규칙 없이 **단일 파이프라인**으로 동작합니다.
+방향성 가상 질의 브리지 그래프(`Q+ -> Q-/body`)와 양방향 국소 연속성(`NEXT`), 그리고 단 1회의 경량 브리지 확장을 결합한 멀티홉 질의응답 RAG 프레임워크입니다. 별도의 교차 인코더 재순위(reranker) 모델이나 임의의 유사도 임계치 없이 단일 파이프라인으로 동작합니다.
 
 ---
 
 ## 핵심 아키텍처
 
-1. **고정 문장 수 청킹 및 병렬 매핑** (`models/bihypo/chunker.py`)
-   - 문서를 최대 `MAX_CHUNK_SENTENCES`(기본 8문장) 단위로 분할하고, 각 청크에 대해 병렬로 두 방향의 가상 질문을 생성합니다.
-   - `Q-` (내향 질문): 해당 청크만으로 직접 답할 수 있는 사실 질문
-   - `Q+` (외향 브리지 질문): 해당 청크의 개체·사건을 근거로 다른 문서의 추가 정보를 요구하는 연결 질문
-2. **채널 분리 색인 및 오프라인 방향성 HOP 그래프** (`models/bihypo/indexer.py`)
-   - 본문(`body_embedding`), 내향 질문(`q_minus_embedding`), 외향 질문(`q_plus_embedding`)을 각각 분리된 Neo4j 벡터·전문 인덱스로 색인합니다.
-   - 색인 종료 후 `Q+`의 질의 모드 임베딩으로 다른 문서의 `Q-` 및 본문 인덱스를 조회해, 점수 임계치 없이 상위 `HOP_LINK_LIMIT`개의 방향성 `HOP` 간선을 구축합니다.
-3. **단일 패스 병렬 다중 채널 검색 및 가중치 그래프 탐색** (`models/bihypo/retriever.py`, `models/bihypo/graphrag.py`)
-   - 질의 재작성 변형과 `Q-`/`body`/`Q+` 3개 채널을 한 번의 병렬 호출로 조회해 RRF(Reciprocal Rank Fusion)로 결합합니다.
-   - 별도 재순위 모델 없이 임베딩 코사인 유사도와 정규화 RRF 점수의 가중 합(`(1 - α)·cos + α·norm_rrf`)으로 순위를 매깁니다.
-   - 간선 가중치(`edge_score`) 내림차순으로 `HOP` 간선과 양방향 인접 문맥(`NEXT`)을 탐색하고 홉 감쇠율(`HOP_DECAY`)을 반영해 최종 문맥을 구성하고 답변을 생성합니다.
+1. **Stage 1 — 고정 문장 수 청킹, 병렬 `Q-`/`Q+` 매핑 및 오프라인 이중 그래프 구축** (`models/bihypo/chunker.py`, `models/bihypo/indexer.py`)
+   - 문서를 최대 `MAX_CHUNK_SENTENCES`(기본 8문장) 단위로 분할하고 동일 문서 내 인접 청크 사이에 양방향 `NEXT` 간선을 연결합니다.
+   - 각 청크에 대해 병렬 LLM 호출로 해당 청크만으로 직접 답할 수 있는 내향 질문(`Q-`)과 후속 문서를 추가로 조회해야 하는 외향 질문(`Q+`)을 생성합니다.
+   - 원문(`body_embedding`), 내향 질문(`q_minus_embedding`), 외향 질문(`q_plus_embedding`)을 각각 독립된 2560차원 Neo4j 벡터·전문 인덱스에 분리 색인한 뒤, 임계치 없이 `Q+`의 질의 모드 임베딩으로 타 문서의 `Q-`·`body` 인덱스를 조준하는 상위 `HOP_LINK_LIMIT`(기본 5)개의 방향성 `HOP` 간선을 구축합니다.
+
+2. **Stage 2 — 재순위 모델 없는 3채널 병렬 RRF 및 가중치 그래프 탐색** (`models/bihypo/retriever.py`)
+   - `Q-`, `body`, `Q+` 세 채널의 벡터·전문 검색을 한 번의 병렬 호출로 조회해 RRF(Reciprocal Rank Fusion)로 통합합니다.
+   - 별도 재순위 모델 없이 임베딩 코사인 유사도와 정규화 RRF 점수의 선형 결합(`(1 - α)·cos + α·norm_rrf`, 기본 `α = 0.35`)으로 1차 시드 후보를 정렬합니다.
+   - 간선 가중치(`edge_score`) 내림차순으로 1-홉 방향성 `HOP` 간선과 양방향 인접 `NEXT` 간선을 탐색하고 홉 감쇠율(`HOP_DECAY = 0.90`)을 반영합니다.
+
+3. **Stage 3 — 국소 문맥 연속화 및 1회 경량 브리지 확장** (`models/bihypo/retriever.py`, `models/bihypo/graphrag.py`)
+   - 1차 탐색 상위 문서에 `NEXT` 인접 창(`±1` 청크, `NEXT_CONTEXT_WINDOW = 1`)을 병합해 청크 경계로 잘린 문맥을 복원합니다.
+   - 단 1회의 경량 LLM 호출(`RAG_ENABLE_BRIDGE_EXPANSION=true`)로 누락된 연결 단서를 묻는 후속 브리지 질의(최대 2개)를 생성해 병렬 그래프 재검색을 수행하고, Bridge RRF(`BRIDGE_RRF_K = 20`, `BRIDGE_FOLLOWUP_WEIGHT = 0.85`)로 결합한 뒤 간결한 단답을 생성합니다.
 
 ---
 
@@ -30,8 +32,8 @@ core/
 models/
   bihypo/
     chunker.py            # 고정 문장 수 청킹 및 병렬 Q-/Q+ 매핑
-    indexer.py            # Neo4j 스키마, 청크 적재, 방향성 HOP 간선 생성
-    retriever.py          # 병렬 3채널 하이브리드 검색, 점수 결합, HOP/NEXT 탐색
+    indexer.py            # Neo4j 스키마, 3채널 색인, 방향성 HOP 및 NEXT 간선 생성
+    retriever.py          # 병렬 3채널 하이브리드 검색, 점수 결합, HOP/NEXT 탐색, 브리지 확장
     text_utils.py         # 텍스트 정규화, 쿼리 이스케이프, 코사인 유사도, 문맥 조합
     graphrag.py           # 색인·검색·답변 생성 통합 진입 클래스
   naive/                  # 비교군 1: 기본 문장 벡터 검색 RAG
@@ -43,7 +45,7 @@ cli/
 data/
   prepare_benchmarks.py   # HotpotQA, 2WikiMultiHopQA, MuSiQue 전체 검증 세트 생성기
 utils/
-  prompts.py              # Q-/Q+ 매핑, 질의 재작성, 답변 생성 프롬프트
+  prompts.py              # Q-/Q+ 매핑, 브리지 확장, 답변 생성 프롬프트
   metrics.py              # 결정론적 QA/IR 표준 평가 지표
   abstain.py              # 답변 거부 문구 판별기
   reporting.py            # 요약/상세/추적/오류 분석 JSONL 출력기
@@ -53,8 +55,29 @@ scripts/
   reset_neo4j.py          # Neo4j 데이터베이스 초기화
   kfold_analysis.py       # K-fold 평균·표준편차·신뢰구간 집계
   paired_bootstrap.py     # 비교군 대비 질의 단위 Paired Bootstrap 유의성 검정
+  ablation_summary.py     # 3×4 심층 병목·홉 분석 및 Ablation 쌍별 부트스트랩 집계
+  lib.sh                  # 실행 스크립트 공통 환경 유틸리티
 tests/                    # 단위 테스트 및 실서버 연동 테스트
 ```
+
+---
+
+## 주요 환경변수 및 Ablation 토글
+
+모든 설정은 [core/config.py](core/config.py)의 `RAGConfig`에서 일괄 관리합니다.
+
+| 환경변수 | 기본값 | 설명 |
+| :--- | :--- | :--- |
+| `RAG_RERANK_FREE_ALPHA` | `0.35` | 코사인 유사도와 정규화 RRF/간선 점수 결합 가중치 `α` (`0.0`~`1.0`) |
+| `RAG_HOP_TARGET` | `q_minus_body` | 오프라인 `HOP` 연결 대상 (`q_minus_body`, `body_knn`, `q_plus`) |
+| `RAG_ENABLE_BRIDGE_EXPANSION` | `true` | Stage 3 1회 경량 브리지 후속 질의 확장 활성화 |
+| `RAG_USE_HOP_EDGES` | `true` | 교차 문서 `HOP` 간선 탐색 사용 여부 |
+| `RAG_USE_NEXT_EDGES` | `true` | 문서 내 양방향 `NEXT` 간선 탐색 사용 여부 |
+| `RAG_USE_WEIGHTED_HOP` | `true` | `HOP` 탐색 시 간선 유사도 가중치(`edge_score`) 반영 여부 |
+| `RAG_NEXT_CONTEXT_WINDOW` | `1` | 최종/브리지 문맥 구성 시 병합할 인접 `NEXT` 청크 반경 (`±1`) |
+| `RAG_GRAPH_HOP_DEPTH` | `1` | 1차 그래프 탐색 깊이 (`0`~`2`) |
+| `RAG_ABLATION_Q_MINUS` | `true` | 1차 검색 시 `Q-` 채널 사용 여부 |
+| `RAG_ABLATION_Q_PLUS` | `true` | 1차 검색 시 `Q+` 채널 사용 여부 |
 
 ---
 
@@ -105,6 +128,12 @@ HotpotQA, 2WikiMultiHopQA, MuSiQue 전체 검증 세트를 통합 스키마로 �
   --bihypo data/results/<TIMESTAMP>/bihypo/musique/bihypo_musique.json \
   --baselines data/results/<TIMESTAMP>/{naive,hoprag,ms_graphrag}/musique/*.json \
   --out-dir data/results/<TIMESTAMP>
+
+# 3×4 심층 병목·홉 분석 및 Ablation 쌍별 부트스트랩 집계
+.venv/bin/python scripts/ablation_summary.py \
+  --exp-dir data/results/exp_3x4 \
+  --deep-dive \
+  --ablation-dir data/results/exp_ablation
 
 # 단위 테스트 (외부 서버 불필요)
 .venv/bin/pytest -v -m "not integration"

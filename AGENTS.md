@@ -37,8 +37,8 @@
 ---
 
 ## 최종 아키텍처 결정 (Architecture & Benchmark Decisions)
-- **핵심 파이프라인**: 고정 문장 수 청킹 + 병렬 질의 매핑, 방향성 `Q+ -> Q-/body` 오프라인 브리지 그래프(임계치 없는 Top-k HOP 연결), 분리된 `body_vector_index`, 단일 패스 병렬 다중 채널(`Q-`/`body`/`Q+`) RRF 결합, 가중치 기반 `HOP` 탐색 + 양방향 `NEXT` + `HOP_DECAY`, 임베딩·RRF 결합 스코어(`(1 - α)·cos + α·norm_rrf`).
+- **핵심 파이프라인**: 고정 문장 수 청킹 + 병렬 질의 매핑, 방향성 `Q+ -> Q-/body` 오프라인 브리지 그래프(임계치 없는 Top-k HOP 연결), 분리된 `body_vector_index`, 단일 패스 병렬 다중 채널(`Q-`/`body`/`Q+`) RRF 결합, 가중치 기반 `HOP` 탐색 + 양방향 `NEXT` + `HOP_DECAY`, 임베딩·RRF 결합 스코어(`(1 - α)·cos + α·norm_rrf`), 국소 `NEXT ±1` 문맥 창 병합 + 1회 경량 브리지 확장.
 - **임베딩 & 저장소**: `EMBEDDING_DIMENSIONS=2560`, 전용 Neo4j 컨테이너(`bihypo-neo4j`) 및 `.env` 사용.
 - **벤치마크 데이터셋**: **MuSiQue**, **2WikiMultiHopQA**, **HotpotQA** (3종 표준 멀티홉 QA 전체 검증 세트, 통합 JSON 스키마, 샘플링 없음).
-- **표준 평가 지표**: 결정론적 QA/IR 지표 전용 (`EM`, `Token F1`, `Contains/SubEM`, `ROUGE-L`, `SP-F1`, `Recall@2/5/10`, `MRR@10`, `MAP@10`, `nDCG@10`, `Latency`, `MuSiQue answer_aliases` 최댓값 반영, 질의별 체크포인트 이어하기 및 설정 스냅샷 기록).
+- **표준 평가 지표**: 결정론적 QA/IR 지표 전용 (`EM`, `Token F1`, `Contains/SubEM`, `ROUGE-L`, `SP-F1`, `Recall@2/5/10`, `FactR@10`, `MRR@10`, `MAP@10`, `nDCG@10`, `Latency`, `MuSiQue answer_aliases` 최댓값 반영, 질의별 체크포인트 이어하기 및 설정 스냅샷 기록).
 - **투고 규정**: TKIPS 학술대회 우수논문 초청 확장판 규정 준수 (관련 문서는 Git 제외 경로인 로컬 `docs/`에 보관).
