@@ -9,10 +9,13 @@ import re
 import shutil
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
+import httpx
 import numpy as np
+import openai
 
 from core.config import RAGConfig
 
@@ -65,13 +68,60 @@ class _EmbedClient:
         self.model = model
         self.dim = dim
         self.api_key = api_key or "EMPTY"
+        self._tls = threading.local()
+
+    def _get_session(self, reset: bool = False):
         import requests
         from requests.adapters import HTTPAdapter
 
-        self._sess = requests.Session()
-        adapter = HTTPAdapter(pool_maxsize=128, pool_connections=16)
-        self._sess.mount("http://", adapter)
-        self._sess.mount("https://", adapter)
+        sess = getattr(self._tls, "sess", None)
+        if reset and sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            sess = None
+        if sess is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_maxsize=32, pool_connections=8)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._tls.sess = sess
+        return sess
+
+    def _post_embeddings(self, batch: list[str]) -> list[list[float]]:
+        import requests
+
+        max_retries = max(1, RAGConfig.LLM_MAX_RETRIES)
+        for attempt in range(max_retries):
+            sess = self._get_session(reset=(attempt > 0))
+            try:
+                r = sess.post(
+                    f"{self.base_url}/embeddings",
+                    json={"model": self.model, "input": batch, "encoding_format": "float"},
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    timeout=180,
+                )
+                if r.status_code >= 500 or r.status_code == 429:
+                    r.raise_for_status()
+                r.raise_for_status()
+                return [item["embedding"] for item in r.json()["data"]]
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(exc, requests.HTTPError) and status is not None and status < 500 and status != 429:
+                    raise
+                if attempt + 1 >= max_retries:
+                    raise
+                delay = RAGConfig.LLM_RETRY_DELAY * (2 ** attempt)
+                logger.warning(
+                    "HopRAG embedding request error (%s), retrying in %.1fs (%d/%d)",
+                    type(exc).__name__,
+                    delay,
+                    attempt + 1,
+                    max_retries,
+                )
+                time.sleep(delay)
+        raise RuntimeError("Unreachable embedding retry exit")
 
     def encode(self, documents, normalize_embeddings: bool = True, device=None):
         _ = normalize_embeddings, device
@@ -89,15 +139,7 @@ class _EmbedClient:
         out = []
         for i in range(0, len(documents), chunk):
             batch = documents[i : i + chunk]
-            r = self._sess.post(
-                f"{self.base_url}/embeddings",
-                json={"model": self.model, "input": batch, "encoding_format": "float"},
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                timeout=180,
-            )
-            r.raise_for_status()
-            for item in r.json()["data"]:
-                out.append(item["embedding"])
+            out.extend(self._post_embeddings(batch))
 
         arr = np.asarray(out, dtype=np.float32)
         return arr[0] if single else arr
@@ -107,9 +149,42 @@ def _install_openai_patches() -> None:
     """Apply input/output length bounds and strict JSON parsing to third_party/HopRAG/tool.py."""
     import tool
 
-    max_output = 512
-    max_input_chars = 3000
+    max_output = RAGConfig.HOPRAG_MAX_OUTPUT_TOKENS
+    max_input_chars = RAGConfig.HOPRAG_MAX_INPUT_CHARS
     orig_get_chat_completion = tool._get_chat_completion
+
+    retry_errors = (
+        httpx.TimeoutException,
+        httpx.ConnectError,
+        openai.APITimeoutError,
+        openai.APIConnectionError,
+        openai.RateLimitError,
+        openai.InternalServerError,
+    )
+
+    def _call_with_transient_retry(attempt_messages, return_json, model, max_tokens, keys):
+        max_retries = max(1, RAGConfig.LLM_MAX_RETRIES)
+        for t_attempt in range(max_retries):
+            try:
+                return orig_get_chat_completion(
+                    attempt_messages,
+                    return_json=return_json,
+                    model=model,
+                    max_tokens=min(max_tokens, max_output),
+                    keys=keys,
+                )
+            except retry_errors as exc:
+                if t_attempt + 1 >= max_retries:
+                    raise
+                delay = RAGConfig.LLM_RETRY_DELAY * (2 ** t_attempt)
+                logger.warning(
+                    "HopRAG transient API error (%s), retrying in %.1fs (%d/%d)",
+                    type(exc).__name__,
+                    delay,
+                    t_attempt + 1,
+                    max_retries,
+                )
+                time.sleep(delay)
 
     def _parse_json_strict(text: str):
         cleaned = str(text or "").strip()
@@ -126,13 +201,7 @@ def _install_openai_patches() -> None:
                     messages[i] = {**messages[i], "content": text[:max_input_chars]}
                 break
         if not (return_json and keys):
-            return orig_get_chat_completion(
-                messages,
-                return_json=return_json,
-                model=model,
-                max_tokens=min(max_tokens, max_output),
-                keys=keys,
-            )
+            return _call_with_transient_retry(messages, return_json, model, max_tokens, keys)
 
         attempts = max(1, RAGConfig.RETRY_COUNT)
         for attempt in range(attempts):
@@ -145,13 +214,7 @@ def _install_openai_patches() -> None:
                     }
                 )
             try:
-                res = orig_get_chat_completion(
-                    attempt_messages,
-                    return_json=return_json,
-                    model=model,
-                    max_tokens=min(max_tokens, max_output),
-                    keys=keys,
-                )
+                res = _call_with_transient_retry(attempt_messages, return_json, model, max_tokens, keys)
             except (json.JSONDecodeError, ValueError, TypeError):
                 if attempt + 1 >= attempts:
                     raise
@@ -173,9 +236,9 @@ def _install_openai_patches() -> None:
             except (json.JSONDecodeError, ValueError, TypeError):
                 obj = None
             if isinstance(obj, dict):
-                lower_map = {str(k).lower(): v for k, v in obj.items()}
-                if all(str(k).lower() in lower_map for k in keys):
-                    return (*[lower_map[str(k).lower()] for k in keys], chat_history)
+                lower_map = {str(k).strip().lower(): v for k, v in obj.items()}
+                if all(str(k).strip().lower() in lower_map for k in keys):
+                    return (*[lower_map[str(k).strip().lower()] for k in keys], chat_history)
         raise ValueError(f"HopRAG JSON response missing required keys {keys!r}")
 
     tool._get_chat_completion = _capped_get_chat_completion
@@ -269,40 +332,6 @@ def _spacy_ner_eng(text: str) -> list[str]:
         seen.add(lemma)
         out.append(lemma)
     return out
-
-
-def _patch_hopbuilder_for_pandas2() -> None:
-    import HopBuilder
-
-    if getattr(HopBuilder.QABuilder.create_edge, "_patched_for_pandas2", False):
-        return
-
-    import inspect
-    import textwrap
-    import pandas as pd
-
-    src = textwrap.dedent(inspect.getsource(HopBuilder.QABuilder.create_edge))
-    replacements = [
-        (
-            "cartesian1['keywords_both']=cartesian1.apply(lambda x:x['keywords_x'].union(x['keywords_y']),axis=1)",
-            "cartesian1['keywords_both']=[set(kx).union(set(ky)) for kx,ky in zip(cartesian1['keywords_x'],cartesian1['keywords_y'])]",
-        ),
-        (
-            "cartesian2['keywords_both']=cartesian2.apply(lambda x:x['keywords_x'].union(x['keywords_y']),axis=1)",
-            "cartesian2['keywords_both']=[set(kx).union(set(ky)) for kx,ky in zip(cartesian2['keywords_x'],cartesian2['keywords_y'])]",
-        ),
-    ]
-    for old, new in replacements:
-        if old not in src:
-            raise RuntimeError(f"HopBuilder.create_edge source pattern not found: {old[:60]}...")
-        src = src.replace(old, new)
-
-    namespace = dict(HopBuilder.__dict__)
-    namespace.update({"pd": pd})
-    exec(compile(src, "<hop_create_edge_patched>", "exec"), namespace)
-    patched = namespace["create_edge"]
-    patched._patched_for_pandas2 = True  # type: ignore[attr-defined]
-    HopBuilder.QABuilder.create_edge = patched
 
 
 def _patch_create_nodes_offline_parallel() -> None:
@@ -556,22 +585,7 @@ def _patch_create_edge_batched() -> None:
     if getattr(HopBuilder.QABuilder.create_edge, "_patched_edge_batched", False):
         return
 
-    orig_create_edge = HopBuilder.QABuilder.create_edge
     batch_size = max(1, RAGConfig.HOPRAG_EDGE_BATCH)
-
-    class _NullSession:
-        def run(self, *_a, **_kw):
-            return iter([])
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            pass
-
-    class _NullDriver:
-        def session(self):
-            return _NullSession()
 
     def _batched_create_edge(self, node2questiondict, docid2nodes):
         import config as hop_config
@@ -585,15 +599,7 @@ def _patch_create_edge_batched() -> None:
                 database=hop_config.neo4j_dbname,
             )
 
-        real_driver = self.driver
-        if len(node2questiondict) > RAGConfig.HOPRAG_EDGE_CHUNK_LIMIT:
-            self.edges, self.abstract2chunk = _edges_via_chunked_topk(node2questiondict, docid2nodes)
-        else:
-            self.driver = _NullDriver()
-            try:
-                orig_create_edge(self, node2questiondict, docid2nodes)
-            finally:
-                self.driver = real_driver
+        self.edges, self.abstract2chunk = _edges_via_chunked_topk(node2questiondict, docid2nodes)
 
         edge_name = hop_config.edge_name
         p2a_query = (
@@ -666,6 +672,7 @@ def _setup_hoprag_modules(corpus_tag: str) -> None:
     config.embed_model_dict = {RAGConfig.EMBEDDING_MODEL: "(vllm-served)"}
     config.embed_dim = RAGConfig.EMBEDDING_DIMENSIONS
     config.signal = "\n\n"
+    config.max_try_num = max(2, RAGConfig.RETRY_COUNT)
     config.max_thread_num = max(1, RAGConfig.HOPRAG_MAX_THREADS)
 
     safe = "".join(c if c.isalnum() else "_" for c in corpus_tag)
@@ -727,7 +734,6 @@ def _setup_hoprag_modules(corpus_tag: str) -> None:
 
     _hb.get_question_list = _safe_get_question_list
 
-    _patch_hopbuilder_for_pandas2()
     _patch_create_nodes_offline_parallel()
     _patch_create_edge_batched()
 

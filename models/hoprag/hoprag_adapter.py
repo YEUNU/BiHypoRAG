@@ -216,7 +216,8 @@ class HopRAGAdapter:
                 response = _run_coro_sync(self.llm.generate_response(messages, temperature=0.0), loop=self._active_loop)
                 return response, messages
             generated = _run_coro_sync(self.llm.generate_json(messages, temperature=0.0), loop=self._active_loop)
-            values = [generated.get(k, "") for k in (keys or [])]
+            norm_map = {str(k).strip().lower(): v for k, v in generated.items()}
+            values = [norm_map.get(str(k).strip().lower(), "") for k in (keys or [])]
             return (*values, messages)
 
         sparse_node_index = self.vector_index.replace("_node_dense_idx", "_node_sparse_idx")

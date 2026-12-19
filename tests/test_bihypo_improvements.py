@@ -1081,6 +1081,121 @@ async def test_retrieve_body_plus_qplus_channel_weights(monkeypatch):
     assert by_id["body_1"]["rrf_score"] > by_id["q_plus_1"]["rrf_score"] * 4.0
 
 
+# 29. HopRAG indexer preserves full prompt + passage past 3000 chars and strips JSON key whitespace
+def test_hoprag_indexer_preserves_full_prompt_and_strips_json_keys(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from core.config import RAGConfig
+    from models.hoprag.official_indexer import _install_openai_patches
+
+    spec = importlib.util.spec_from_file_location(
+        "hop_third_party_config",
+        str(Path(__file__).resolve().parents[1] / "third_party" / "HopRAG" / "config.py"),
+    )
+    assert spec and spec.loader
+    hop_cfg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hop_cfg)
+
+    passage = "Christopher Nolan directed Inception in 2010. " * 30  # > 1,300 chars
+    prompt_fixed = hop_cfg.extract_template_fixed_eng.format(sentences=[passage])
+    prompt_pending = hop_cfg.extract_template_pending_eng.format(sentences=passage)
+    assert len(prompt_fixed) > 4000
+    assert len(prompt_pending) > 4000
+
+    fake_tool = types.ModuleType("tool")
+    seen_prompts: list[str] = []
+    seen_max_tokens: list[int] = []
+
+    def fake_orig(messages, return_json=True, model=None, max_tokens=4096, keys=None):
+        _ = return_json, model, keys
+        seen_prompts.append(messages[-1]["content"])
+        seen_max_tokens.append(max_tokens)
+        return (messages + [{"role": "assistant", "content": '{" Question List ": ["Who founded X?"]}'}],)
+
+    fake_tool._get_chat_completion = fake_orig  # type: ignore[attr-defined]
+    fake_tool.txt2obj = json.loads  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tool", fake_tool)
+
+    _install_openai_patches()
+    for prompt in (prompt_fixed, prompt_pending):
+        qlist, _hist = fake_tool._get_chat_completion(
+            [{"role": "user", "content": prompt}],
+            keys=["Question List"],
+            max_tokens=4096,
+        )
+        assert qlist == ["Who founded X?"]
+
+    assert seen_prompts[0] == prompt_fixed
+    assert seen_prompts[1] == prompt_pending
+    assert "Christopher Nolan directed Inception in 2010." in seen_prompts[0]
+    assert "Christopher Nolan directed Inception in 2010." in seen_prompts[1]
+    assert seen_max_tokens == [RAGConfig.HOPRAG_MAX_OUTPUT_TOKENS, RAGConfig.HOPRAG_MAX_OUTPUT_TOKENS]
+
+
+# 30. Small-scale HopRAG edge building (<=10 nodes) uses single chunked-topk path without KeyError
+def test_hoprag_batched_create_edge_handles_small_node_counts(monkeypatch):
+    import numpy as np
+    from models.hoprag.official_indexer import _patch_create_edge_batched
+
+    class _FakeBuilder:
+        def __init__(self, driver):
+            self.driver = driver
+            self.edges = None
+            self.abstract2chunk = None
+
+        def create_edge(self, *_args, **_kwargs):
+            raise AssertionError("Legacy upstream HopBuilder.create_edge should not be called")
+
+    fake_hb = types.ModuleType("HopBuilder")
+    fake_hb.QABuilder = _FakeBuilder  # type: ignore[attr-defined]
+    fake_cfg = types.SimpleNamespace(edge_name="HO_small_p2a", neo4j_url="", neo4j_user="", neo4j_password="", neo4j_dbname="")
+    monkeypatch.setitem(sys.modules, "HopBuilder", fake_hb)
+    monkeypatch.setitem(sys.modules, "config", fake_cfg)
+
+    recorded_runs: list[tuple[str, list[dict]]] = []
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def run(self, cypher, params):
+            recorded_runs.append((cypher, params["rows"]))
+            return iter([])
+
+    class _FakeDriver:
+        def session(self):
+            return _FakeSession()
+
+    _patch_create_edge_batched()
+    builder = fake_hb.QABuilder(_FakeDriver())
+    docid2nodes = {"d1.txt": [1, 2], "d2.txt": [3]}
+    node2q = {
+        (1, "d1.txt"): {
+            "pending": [("Where is Y?", {"y"}, np.array([1.0, 0.0], dtype=np.float32))],
+            "answerable": [("What is X?", {"x"}, np.array([0.0, 1.0], dtype=np.float32))],
+        },
+        (2, "d1.txt"): {
+            "pending": [],
+            "answerable": [("Detail inside d1?", {"z"}, np.array([0.2, 0.8], dtype=np.float32))],
+        },
+        (3, "d2.txt"): {
+            "pending": [],
+            "answerable": [("Where is Y?", {"y"}, np.array([1.0, 0.0], dtype=np.float32))],
+        },
+    }
+
+    builder.create_edge(node2q, docid2nodes)
+    assert len(builder.edges) == 1
+    assert int(builder.edges.iloc[0]["node_id_x"]) == 1
+    assert int(builder.edges.iloc[0]["node_id_y"]) == 3
+    assert len(recorded_runs) >= 1
+
+
+
+
 
 
 
